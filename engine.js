@@ -18,6 +18,9 @@ import {
   TaskStore, ResourceStore, TaskIndex, isValidTaskId,
   createTask, addActivity as graphAddActivity, addViolation as graphAddViolation,
 } from './graph.js'
+import { startRecordingProxy, appendTraffic, loadTraffic, maybeArchiveTraffic } from './traffic.js'
+import { compileInterceptRules } from './guard.js'
+import { AssetStore } from './assets.js'
 import { interruptChildren as interruptChildrenImpl, interruptChild as interruptChildImpl, runChild as runChildImpl, awaitChild as awaitChildImpl, outcome as outcomeImpl, abortOnly as abortOnlyImpl, abortOrTimeout as abortOrTimeoutImpl, nudge as nudgeImpl } from './runner.js'
 import { runLoop as runLoopImpl, finish as finishImpl, completeGracefully as completeGracefullyImpl, beginSettling as beginSettlingImpl, drain as drainImpl, plannerRound as plannerRoundImpl, dispatchWorkers as dispatchWorkersImpl, runWorker as runWorkerImpl, finishWorker as finishWorkerImpl, pushEvent as pushEventImpl, wake as wakeImpl, waitEvent as waitEventImpl, sleepOrAbort as sleepOrAbortImpl, checkStalledWorkers as checkStalledWorkersImpl } from './scheduler.js'
 import { maybeRunAnalyst as maybeRunAnalystImpl } from './analyst.js'
@@ -29,11 +32,12 @@ import { handleSessionEvent as handleSessionEventImpl } from './session-indexer.
 import { lintGoalTexts } from './guard.js'
 import { loadEngagement, validateEngagement, ensureArtexGitignored } from './engagement.js'
 import { loadSkillPacks } from './skills.js'
-import { violationNudgePrompt, tokenCapSettlePrompt } from './prompts.js'
+import { violationNudgePrompt, guardNudgePrompt, tokenCapSettlePrompt } from './prompts.js'
 import { sleep } from './util.js'
 import { normalizeConfig } from './config.js'
-import { TOOL_NAMES, denyForRole, policyDenyForTask } from './policy.js'
+import { TOOL_NAMES, denyForRole, policyDenyForTask, sandboxDenyForMode } from './policy.js'
 import { finishIntent } from './graph.js'
+import { SandboxManager } from './sandbox/index.js'
 
 export { DEFAULTS } from './config.js'
 
@@ -62,6 +66,14 @@ export class ArtexEngine {
     this.providerName = this.config.provider
     this.disposed = false
     this.toolNames = [...TOOL_NAMES]
+    /** 执行沙箱：mode=off 时是空壳，不做任何探测。 */
+    this.sandbox = new SandboxManager({ config: this.config.sandbox, logger: this.logger })
+  }
+
+  /** 任务生效的沙箱模式：任务 policy > 插件配置。 */
+  sandboxMode(task) {
+    const mode = task?.policy?.sandboxMode || this.config.sandbox?.mode || 'off'
+    return ['off', 'parse', 'work', 'strict'].includes(mode) ? mode : 'off'
   }
 
   /** 真实注册的工具名（index.js 注册后注入；缺省用 policy 的静态清单）。 */
@@ -73,9 +85,11 @@ export class ArtexEngine {
     return denyForRole(role, this.toolNames)
   }
 
-  /** 角色 deny ∪ 任务级沙箱策略（read_only/allowed_tools）的 deny：spawn 时只认工具名。 */
+  /** 角色 deny ∪ 任务级沙箱策略（read_only/allowed_tools）∪ 执行沙箱的宿主工具 deny。 */
   denyForTask(task, role) {
-    return policyDenyForTask(task?.policy || {}, role, this.toolNames)
+    const base = policyDenyForTask(task?.policy || {}, role, this.toolNames)
+    const extra = sandboxDenyForMode(this.sandboxMode(task))
+    return [...new Set([...base, ...extra])]
   }
 
   get subagents() {
@@ -95,6 +109,7 @@ export class ArtexEngine {
     entry = {
       tasks: new TaskStore(cwd, { onError: (error) => this.logger.warn?.(`[artex] snapshot save failed: ${error?.message || error}`) }),
       resources: new ResourceStore(cwd),
+      assets: new AssetStore(cwd),
     }
     this.stores.set(cwd, entry)
     if (this.stores.size > MAX_CACHED_STORES) this.evictStore()
@@ -127,7 +142,7 @@ export class ArtexEngine {
   }
 
   resolveProvider() {
-    const names = this.subagents.list()
+    const names = (typeof this.subagents.list === "function") ? this.subagents.list() : [this.providerName, "spawn", "fork", "in-process", "claude-code", "codex", "acp", "dsh-sdk"].filter(n => { if (!n) return false; try { return !!this.subagents.getProvider(n) } catch (err) { return false } })
     const requested = this.providerName
     if (requested && names.includes(requested)) return requested
     const fallback = names.includes('spawn') ? 'spawn' : names[0]
@@ -303,7 +318,8 @@ export class ArtexEngine {
       outDir: stores.tasks.taskDir(id),
       limits: {
         maxWorkers: Math.max(0, Number(merged.maxWorkers) || 0),
-        maxRounds: Math.max(1, Number(merged.maxRounds) || 1),
+        // 0=不限轮（对齐原版 ARTEX）；显式正整数仍是安全阀。
+        maxRounds: Number.isFinite(Number(merged.maxRounds)) && Number(merged.maxRounds) >= 0 ? Math.floor(Number(merged.maxRounds)) : 0,
         maxStalls: Math.max(1, Number(merged.maxStalls) || 1),
         debounceMs: Math.max(50, Number(merged.debounceMs) || 800),
         heartbeatMs: Math.max(1000, Number(merged.heartbeatMs) || 600000),
@@ -316,6 +332,25 @@ export class ArtexEngine {
       },
     })
     task.provider = this.providerName
+    // 记录 caller 是否显式给了 goals：没给时 runLoop 先跑 goals 子代理（对齐原版 goals agent）。
+    task.goalsProvided = Array.isArray(goals) && goals.length > 0
+    // 防线档位在启动时固化成快照：提示词、报告、审计轨迹读同一份值，
+    // 之后改插件配置不会让"当时按什么档位处置"变得不可考。
+    this.snapshotGuardPolicy(task)
+    // 执行沙箱：模式非 off 时先探测后端，失败直接拒绝启动（fail-closed，绝不回退宿主）。
+    const sandboxMode = this.sandboxMode(task)
+    if (sandboxMode !== 'off') {
+      try {
+        await this.sandbox.ensure(sandboxMode)
+        task.sandbox = this.sandbox.describe(sandboxMode)
+      } catch (error) {
+        this.tasks.delete(id)
+        throw new Error(
+          `ARTEX 任务 ${id} 的沙箱不可用（mode=${sandboxMode}）：${error?.message || error}。`
+          + ' 不会回退到宿主执行；请修好后端，或显式把 sandbox.mode 设为 off。',
+        )
+      }
+    }
     const rt = this.makeRuntime(task, agent)
     rt.done = new Promise((resolve) => { rt.doneResolve = resolve })
     this.tasks.set(id, rt)
@@ -466,6 +501,42 @@ export class ArtexEngine {
         summary: `装载技能包：${rt.skillPacks.map(p => p.name).join(', ')}`,
       })
     }
+    await this.startTrafficRecording(rt)
+  }
+
+  /**
+   * 启动记录型流量代理（原版 traffic/ 记录代理的最小对齐）：每任务一个本地代理 + 自签 CA，
+   * HTTP 与 HTTPS(MITM) 请求/响应落 <outDir>/traffic.jsonl；端口与 CA 写入 task.traffic 供
+   * worker 提示词（HTTP_PROXY/HTTPS_PROXY/CURL_CA_BUNDLE/NODE_EXTRA_CA_CERTS）。
+   */
+  async startTrafficRecording(rt) {
+    const task = rt.task
+    if (this.config.trafficRecord === false) return undefined
+    try {
+      const existing = loadTraffic(task, 5000)
+      rt.trafficSeq = existing.reduce((max, row) => Math.max(max, Number(row.id) || 0), 0)
+      const proxy = await startRecordingProxy({
+        bodyLimit: Math.max(1024, Number(this.config.trafficBodyLimit) || 65536),
+        logger: this.logger,
+        onRecord: (row) => {
+          rt.trafficSeq = (rt.trafficSeq || 0) + 1
+          row.id = rt.trafficSeq
+          appendTraffic(task, row)
+          maybeArchiveTraffic(rt.task, this.config?.trafficMaxLines || 5000)
+        },
+      })
+      let caPath
+      try {
+        if (task.outDir) caPath = proxy.writeCa(task.outDir)
+      } catch { /* 写 CA 失败时仅用内存 CA，worker 仍可从 task.traffic.ca_pem 取 */ }
+      rt.trafficProxy = proxy
+      task.traffic = { url: proxy.url, ca_path: caPath }
+      this.addActivity(rt, { intentId: null, worker: 'engine', kind: 'system', summary: `记录代理已启动：${proxy.url}（CA ${caPath || '内存'}）` })
+      return proxy
+    } catch (error) {
+      this.logger.warn?.(`[artex] traffic proxy start failed: ${error?.message || error}`)
+      return undefined
+    }
   }
 
   async dispose() {
@@ -479,10 +550,22 @@ export class ArtexEngine {
       sleep(3000),
     ])
     // 把合并写队列里尚未落盘的快照刷掉，避免插件卸载丢最近状态。
+    // 两段式：先等 appends 收敛再 flush，最后再等一次——卸载期间子会话的最后一次
+    // 写回可能刚好在 flush 之后排进来，不收敛会留下"目录被删后又被重建"的竞态。
     await Promise.race([
-      Promise.allSettled([...this.stores.values()].map(entry => entry.tasks.flushAll())),
+      Promise.allSettled([...this.stores.values()].map(async (entry) => {
+        await entry.tasks.settle?.()
+        await entry.tasks.flushAll()
+        await entry.tasks.settle?.()
+        await entry.tasks.flushAll()
+      })),
       sleep(2000),
     ])
+    try {
+      await this.sandbox.dispose()
+    } catch (error) {
+      this.logger.warn?.(`[artex] sandbox dispose failed: ${error?.message || error}`)
+    }
   }
 
   interruptChildren(rt) {
@@ -498,6 +581,11 @@ export class ArtexEngine {
   }
 
   finish(rt, status, detail) {
+    try {
+      const proxy = rt?.trafficProxy
+      rt.trafficProxy = undefined
+      if (proxy) void proxy.close?.().catch(() => undefined)
+    } catch { /* ignore */ }
     return finishImpl(this, rt, status, detail)
   }
   async completeGracefully(rt, detail) {
@@ -635,7 +723,8 @@ export class ArtexEngine {
   }
 
   addIntents(task, items, options = {}) {
-    return addIntentsImpl(this, task, items, options)
+    // 意图级确定性审批门：任务 policy > 插件配置，默认开。
+    return addIntentsImpl(this, task, items, { intentGuard: this.intentGuard(task), ...options })
   }
 
   addHint(task, texts) {
@@ -704,39 +793,127 @@ export class ArtexEngine {
   }
 
   /**
-   * P0-1 引擎级 scope 越界处置（session-indexer 在 worker 工具调用事件上调用）：
-   * 记录 → 当场提醒 worker → 唤醒 planner；stop 档直接停止任务。
-   * 注意边界：DSH 不给插件 OS 级路径/网络沙箱，这里是"检测+提醒+停任务"，
-   * 无法在工具调用执行前抢占拦截——抢占靠 allowed_tools 白名单与 read_only。
+   * 把防线档位与蜜标固化进 task.policy（启动时调用一次）。
+   * 提示词、回执、报告、扫描都读这份快照：之后改插件配置不会改变"当时按什么判据处置"。
    */
-  flagScopeViolation(rt, role, toolName, verdict) {
-    if (!rt || rt.finished || !verdict || verdict.misses.length === 0) return
+  snapshotGuardPolicy(task) {
+    task.policy.artifactGuard = this.artifactEnforcement(task)
+    task.policy.intentGuard = this.intentGuard(task)
+    task.policy.canaryTokens = this.canaryTokens(task)
+    task.policy.sandboxMode = this.sandboxMode(task)
+    return task.policy
+  }
+
+  /** 产物执行检测档位：任务 policy > 插件配置，默认 warn。off=不做检测。 */
+  artifactEnforcement(task) {
+    const mode = task?.policy?.artifactGuard || this.config.artifactGuard || 'warn'
+    return ['off', 'warn', 'stop'].includes(mode) ? mode : 'warn'
+  }
+
+  /** 意图级审批门：任务 policy > 插件配置，默认开。 */
+  intentGuard(task) {
+    const value = task?.policy?.intentGuard
+    if (typeof value === 'boolean') return value
+    return this.config.intentGuard !== false
+  }
+
+  /** 可配置拦截规则（插件配置 interceptRules，编译缓存按数组引用失效）。 */
+  interceptRules() {
+    const raw = Array.isArray(this.config.interceptRules) ? this.config.interceptRules : []
+    if (raw.length === 0) return []
+    if (this._interceptCache?.raw === raw) return this._interceptCache.rules
+    const rules = compileInterceptRules(raw, this.logger)
+    this._interceptCache = { raw, rules }
+    return rules
+  }
+
+  /** 蜜标值：插件配置 + 任务 policy 合并去重。 */
+  canaryTokens(task) {
+    const merged = [...(Array.isArray(this.config.canaryTokens) ? this.config.canaryTokens : []),
+      ...(Array.isArray(task?.policy?.canaryTokens) ? task.policy.canaryTokens : [])]
+    return [...new Set(merged.map(t => String(t ?? '').trim()).filter(t => t.length >= 8))]
+  }
+
+  /**
+   * 防线事件统一处置（session-indexer 在 worker 工具调用/结果事件上调用）：
+   * 记录 → 当场提醒 worker → 唤醒 planner；stop 档或蜜标命中直接停任务。
+   *
+   * 边界（必须说清）：DSH 不给插件 OS 级沙箱，也不给"工具执行前"抢占钩子，
+   * 这里能做的只有**确定性发现 + 处置**；真正的阻断靠 allowed_tools / read_only /
+   * 一次性解析环境。所以扫描必须低误报——宁可漏一条，不可天天叫狼。
+   */
+  flagGuardViolation(rt, role, event) {
+    const { kind = 'scope', tool, hits = [], misses = [], targets = [], detail } = event || {}
+    if (!rt || rt.finished) return
     const task = rt.task
-    const enforcement = this.scopeEnforcement(task)
-    const entry = graphAddViolation(task, {
-      tool: toolName,
-      intentId: role?.intentId ?? null,
-      targets: verdict.targets,
-      misses: verdict.misses,
-      enforcement,
-    })
+    const enforcement = event?.enforcement
+      || (kind === 'scope' ? this.scopeEnforcement(task) : (kind === 'canary' ? 'stop' : this.artifactEnforcement(task)))
+    const entry = graphAddViolation(task, { kind, tool, intentId: role?.intentId ?? null, targets, misses, hits, detail, enforcement })
+    const labels = hits.length > 0 ? hits : misses
+    const text = {
+      scope: `scope 越界：${tool} 目标 ${labels.join(', ')} 不在 allowed_targets 内`,
+      artifact: `产物执行特征：${tool} 命中 ${labels.join(' / ')}`,
+      canary: `蜜标命中：${tool} 读到 owner 放置的假凭据（${labels.join(', ')}）`,
+      intercept: `拦截规则命中：${tool} 命中 ${labels.join(' / ')}`,
+    }[kind] || `防线事件：${tool}`
     this.addActivity(rt, {
       intentId: entry.intentId,
       worker: 'engine',
       kind: 'violation',
-      summary: `scope 越界：${toolName} 目标 ${entry.misses.join(', ')} 不在 allowed_targets 内`,
-      detail: `工具：${toolName}\n提取目标：${entry.targets.join(', ') || '-'}\n越界目标：${entry.misses.join(', ')}\n处置档位：${enforcement}`,
+      summary: text,
+      detail: [`工具：${tool}`, hits.length > 0 ? `命中：${labels.join(' / ')}` : '', detail || '', `处置档位：${enforcement}`]
+        .filter(Boolean).join('\n'),
     })
     const childId = role?.intentId ? rt.children.get(`intent-${role.intentId}`) : undefined
     if (childId) {
-      void this.nudge(rt, childId, violationNudgePrompt({ tool: toolName, misses: entry.misses, enforcement }))
+      const prompt = kind === 'scope'
+        ? violationNudgePrompt({ tool, misses: labels, enforcement })
+        : guardNudgePrompt({ kind, tool, hits: labels, enforcement })
+      void this.nudge(rt, childId, prompt)
     }
-    this.pushEvent(rt, { kind: 'violation', summary: `意图 #${role?.intentId ?? '-'} 越界（${entry.misses.join(', ')}）` })
-    if (enforcement === 'stop') {
-      this.finish(rt, 'stopped', `scope 越界停止：${entry.misses.join(', ')} 不在 allowed_targets 内`)
+    this.pushEvent(rt, { kind: 'violation', summary: `意图 #${role?.intentId ?? '-'} ${kind === 'scope' ? '越界' : kind === 'canary' ? '蜜标命中' : kind === 'intercept' ? '拦截规则' : '产物执行特征'}（${labels.join(', ')}）` })
+    if (enforcement === 'stop' || kind === 'canary') {
+      this.finish(rt, 'stopped', `${kind === 'canary' ? '蜜标命中' : kind === 'scope' ? 'scope 越界' : kind === 'intercept' ? '拦截规则命中' : '产物执行特征'}停止：${labels.join(', ')}（工具 ${tool}）`)
       return
     }
     void this.persist(rt)
+  }
+
+  /** scope 越界的薄封装（保留旧调用点与语义）。 */
+  flagScopeViolation(rt, role, toolName, verdict) {
+    if (!rt || rt.finished || !verdict || verdict.misses.length === 0) return
+    this.flagGuardViolation(rt, role, {
+      kind: 'scope',
+      tool: toolName,
+      targets: verdict.targets,
+      misses: verdict.misses,
+      enforcement: this.scopeEnforcement(rt.task),
+    })
+  }
+
+  /**
+   * 沙箱出网用量（工具调用后由 artex_exec 写入）：累计放行/拒绝/配额超限，
+   * 审计文件路径也留痕，报告与状态按这个口径展示。
+   */
+  recordSandboxUsage(task, usage, auditPath) {
+    if (!task || !usage) return
+    const previous = task.sandboxUsage
+    task.sandboxUsage = {
+      allowed: Number(usage.allowed) || 0,
+      denied: Number(usage.denied) || 0,
+      quota_exceeded: Number(usage.quotaExceeded ?? previous?.quota_exceeded) || 0,
+      quota: Number(usage.quota) || Number(previous?.quota) || 0,
+      audit: auditPath ? String(auditPath) : previous?.audit,
+      at: Date.now(),
+    }
+    const rt = this.tasks.get(task.id)
+    if (rt && !rt.finished) void this.persist(rt)
+  }
+
+  /** 某任务当前累计的沙箱出网用量（状态/报告用）。 */
+  sandboxUsageOf(task) {
+    if (!task?.sandboxUsage) return undefined
+    return { ...task.sandboxUsage, mode: task.sandbox?.mode || this.sandboxMode(task) }
   }
 
   /**

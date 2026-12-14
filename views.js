@@ -3,7 +3,9 @@
  * 只读投影，不修改图。
  */
 
-import { intentById, nodeById, nodeKind, openIntents, runningIntents, truncate, intentDepsSatisfied, intentAwaitingApproval } from './model.js'
+import { intentById, nodeById, nodeKind, openIntents, runningIntents, truncate, intentDepsSatisfied, intentAwaitingApproval, summarizeViolations } from './model.js'
+import { assetCoverage, untestedAssets, inScopeAssets } from './assets.js'
+const pendingApprovals = (task) => (task.toolApprovals || []).filter(a => a.status === 'pending').map(a => ({ id: a.id, tool: a.tool, labels: a.labels, intent_id: a.intentId }))
 
 /* ---------------------------------------------------------------- queries */
 
@@ -37,6 +39,7 @@ export function overview(task, options = {}) {
   const facts = q ? task.facts.filter(f => `${f.summary}\n${f.detail}`.toLowerCase().includes(q)) : task.facts
   const recent = facts.slice(-factsLimit).reverse()
   const done = task.intents.filter(i => ['done', 'exhausted', 'blocked', 'stopped'].includes(i.state)).slice(-8).reverse()
+  const guardSummary = summarizeViolations(task.violations)
   return {
     task: { id: task.id, description: task.description, goal: task.goal, status: task.status },
     goals: task.goals.map(g => ({ id: g.id, text: g.text, status: g.status, evidence: g.evidence })),
@@ -68,16 +71,32 @@ export function overview(task, options = {}) {
     findings_total: task.stats.findings,
     findings_kept: task.findings.length,
     findings_truncated: task.findings.length > 50 || undefined,
-    hints: task.hints.map(h => ({ id: h.id, text: h.text })),
+    hints: task.hints.map(h => ({ id: h.id, text: h.text, ...(h.trafficRefs?.length ? { traffic_refs: h.trafficRefs } : {}) })),
+    ...(pendingApprovals(task).length ? { pending_tool_approvals: pendingApprovals(task) } : {}),
     todos: task.todos,
     pending_approvals: task.intents.filter(i => intentAwaitingApproval(i)).map(i => ({ id: i.id, summary: truncate(i.summary, 100) })),
-    scope_violations: Array.isArray(task.violations) ? task.violations.length : 0,
+    scope_violations: guardSummary.by_kind.scope,
+    // 产物执行 / 蜜标事件（ArtexPot 防线）：与 scope 分开计数，planner 一眼看出是哪类。
+    guard_events: guardSummary.total > guardSummary.by_kind.scope ? guardSummary : undefined,
+    // 原版对齐：资产 / 任务范围 / 未测资产 / 冷摘要（只在有内容时出现，保持旧快照体积不涨）。
+    assets: Array.isArray(task.assets) && task.assets.length > 0
+      ? {
+        total: task.assets.length,
+        coverage: assetCoverage(task),
+        task_scope: (task.taskScope || []).map(sc => sc.raw),
+        untested: untestedAssets(task).slice(0, 20),
+      }
+      : undefined,
+    digests: Array.isArray(task.digests) && task.digests.length > 0
+      ? task.digests.slice(-6).map(d => ({ id: d.id, count: d.count, summary: truncate(d.summary, 200) }))
+      : undefined,
     stats: {
       round: task.round,
       intents_total: task.stats.intents,
       facts_total: task.stats.facts,
       findings_total: task.stats.findings,
       resources_total: task.stats.resources,
+      assets_total: task.stats.assets || task.assets?.length || 0,
     },
   }
 }
@@ -111,6 +130,8 @@ export function digestOf(task) {
       needs_retest: task.findings.filter(f => f.status === 'needs_retest').length,
     },
     conflicts: Array.isArray(task.conflicts) ? task.conflicts.length : 0,
+    assets: Array.isArray(task.assets) && task.assets.length > 0 ? assetCoverage(task) : undefined,
+    digests: Array.isArray(task.digests) && task.digests.length > 0 ? task.digests.length : undefined,
     intents: states,
     failed_paths: task.intents
       .filter(i => i.state === 'failed')
@@ -176,6 +197,7 @@ export function plannerView(task, options = {}) {
     return row
   }
   const deltaFactIds = new Set((options.delta?.facts || []).map(f => f.id))
+  const guardSummary = summarizeViolations(task.violations)
   return {
     mode: task.mode,
     stale_brief: options.staleBrief === true,
@@ -185,9 +207,20 @@ export function plannerView(task, options = {}) {
     cost: options.cost || undefined,
     // 待审批意图：owner 没点头前不会被领取，planner 不要干等这条路径。
     pending_approvals: task.intents.filter(i => intentAwaitingApproval(i)).map(i => ({ id: i.id, summary: truncate(i.summary, 100), request: i.approval?.request?.reason || i.approval?.request?.action || '' })),
-    scope_violations: (Array.isArray(task.violations) && task.violations.length > 0)
-      ? task.violations.slice(-5).map(v => ({ tool: v.tool, intent_id: v.intentId, misses: v.misses }))
-      : undefined,
+    // 防线事件：scope 越界与产物执行/蜜标分开列，避免 planner 误判"都是越界"。
+    scope_violations: (() => {
+      const scoped = (Array.isArray(task.violations) ? task.violations : []).filter(v => (v.kind || 'scope') === 'scope')
+      return scoped.length > 0 ? scoped.slice(-5).map(v => ({ tool: v.tool, intent_id: v.intentId, misses: v.misses })) : undefined
+    })(),
+    guard_events: (() => {
+      const guarded = (Array.isArray(task.violations) ? task.violations : []).filter(v => v.kind === 'artifact' || v.kind === 'canary')
+      if (guarded.length === 0) return undefined
+      return {
+        total: guardSummary.total,
+        by_kind: guardSummary.by_kind,
+        recent: guarded.slice(-5).map(v => ({ kind: v.kind, tool: v.tool, intent_id: v.intentId, hits: v.hits })),
+      }
+    })(),
     // analysis 由提示词正文单独渲染，避免在 JSON 里重复一遍。
     analysis_round: task.analysis?.round ?? undefined,
     analysis_runs: task.analysisRuns || 0,
@@ -223,14 +256,27 @@ export function plannerView(task, options = {}) {
         retracted: f.retracted === true || undefined,
       })),
     },
+    // 原版对齐：资产覆盖态势（范围内未测资产 → 规划盲区）+ 冷摘要。
+    assets: Array.isArray(task.assets) && task.assets.length > 0
+      ? {
+        ...assetCoverage(task),
+        untested: untestedAssets(task).slice(0, 15).map(a => `#${a.id} ${a.key}`),
+      }
+      : undefined,
+    digests: Array.isArray(task.digests) && task.digests.length > 0
+      ? task.digests.slice(-4).map(d => ({ id: d.id, count: d.count, summary: truncate(d.summary, 160) }))
+      : undefined,
     findings_total: task.stats.findings,
     findings: task.findings.slice(-20).map(f => ({
       id: f.id,
+      fid: f.fid,
       title: truncate(f.title, 100),
       severity: f.severity,
       intent_id: f.intentId,
+      traffic_refs: Array.isArray(f.trafficRefs) && f.trafficRefs.length > 0 ? f.trafficRefs : undefined,
     })),
-    hints: task.hints.map(h => ({ id: h.id, text: truncate(h.text, 200) })),
+    hints: task.hints.map(h => ({ id: h.id, text: truncate(h.text, 200), ...(h.trafficRefs?.length ? { traffic_refs: h.trafficRefs } : {}) })),
+    ...(pendingApprovals(task).length ? { pending_tool_approvals: pendingApprovals(task).slice(0, 10) } : {}),
   }
 }
 
@@ -261,6 +307,10 @@ export function workerView(task, intent, options = {}) {
   if (others.length > 0) view.running_others = others.map(i => `#${i.id} ${truncate(i.summary, 70)}`)
   if (done.length > 0) view.recent_done = done.map(i => `#${i.id} ${i.state} ${truncate(i.summary, 60)}`)
   if (task.hints.length > 0) view.hints = task.hints.map(h => truncate(h.text, 100))
+  if (Array.isArray(intent.assetIds) && intent.assetIds.length > 0) {
+    const byId = new Map((task.assets || []).map(a => [a.id, a]))
+    view.assets = intent.assetIds.map(id => byId.get(id)).filter(Boolean).map(a => `#${a.id} ${a.type} ${a.key}`)
+  }
   return view
 }
 
@@ -300,6 +350,8 @@ export function coverageOf(task) {
     gaps: rows.filter(r => r.gap).map(r => r.id),
     covered: rows.length - rows.filter(r => r.gap).length,
     total: rows.length,
+    assets: assetCoverage(task),
+    untested_assets: untestedAssets(task).slice(0, 50),
     conflicts_total: Array.isArray(task.conflicts) ? task.conflicts.length : 0,
   }
 }

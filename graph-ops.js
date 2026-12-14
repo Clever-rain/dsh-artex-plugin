@@ -3,9 +3,11 @@
  */
 
 import { oneLine } from './util.js'
-import { intentById, danglingParents, findDuplicateFact, findSameSummaryFact, requestApproval as graphRequestApproval, resolveApproval as graphResolveApproval } from './model.js'
+import { intentById, danglingParents, findDuplicateFact, findSameSummaryFact, requestApproval as graphRequestApproval, resolveApproval as graphResolveApproval, trafficRefIds, normalizeTrafficRefs } from './model.js'
 import { addIntents as graphAddIntents, addHint as graphAddHint, proveGoal as graphProveGoal, setTodos as graphSetTodos, setBrief as graphSetBrief, setAnalysis as graphSetAnalysis, promoteIntent as graphPromoteIntent, recordFact as graphRecordFact, reportFinding as graphReportFinding, retestFinding as graphRetestFinding, recordConflict as graphRecordConflict, retractFact as graphRetractFact } from './graph.js'
 import { bindArtifacts, bindSteps } from './evidence.js'
+import { validateAssetIds } from './assets.js'
+import { loadTraffic } from './traffic.js'
 
 function requireRunningIntent(task, intentId) {
   if (intentId == null) return null
@@ -21,10 +23,15 @@ function requireRunningIntent(task, intentId) {
  * - resource_ids 必须已登记在资源图里。
  * 校验失败整体拒绝（不留半批），错误信息直接给模型自纠。
  */
-async function validateAnchors(engine, rt, { parents = [], resourceIds = [] } = {}) {
+async function validateAnchors(engine, rt, { parents = [], resourceIds = [], assetIds = [] } = {}) {
   const badParents = danglingParents(rt.task, parents)
   if (badParents.length > 0) {
     throw new Error(`parents 只能引用本任务已存在的 fact/finding：${badParents.map(id => `#${id}`).join(' ')} 不是有效的 fact/finding 节点（可能已被截断淘汰）`)
+  }
+  // asset_ids：必须指向本任务已登记的资产（原版 exploration_anchors 的存在性校验）。
+  const assetCheck = validateAssetIds(rt.task, assetIds)
+  if (assetCheck.missing.length > 0) {
+    throw new Error(`asset_ids 引用了不存在的资产：${assetCheck.missing.map(id => `#${id}`).join(' ')}（先用 artex_add_assets 登记，再挂锚点）`)
   }
   const ids = [...new Set((resourceIds || []).map(Number).filter(n => Number.isFinite(n) && n > 0))]
   if (ids.length === 0) return
@@ -42,6 +49,7 @@ export async function addIntents(engine, task, items, options = {}) {
       await validateAnchors(engine, rt, {
         parents: item?.parents,
         resourceIds: item?.resource_ids ?? item?.resourceIds,
+        assetIds: item?.asset_ids ?? item?.assetIds,
       })
       // 显式串行依赖：只能引用此前已存在的意图（同批内部暂不互引，跨轮加链更可控）。
       const deps = [...new Set([...(item?.depends_on ?? item?.dependsOn ?? [])].flat().map(Number).filter(n => Number.isFinite(n) && n > 0))]
@@ -50,7 +58,8 @@ export async function addIntents(engine, task, items, options = {}) {
         throw new Error(`depends_on 引用了不存在的意图：${missing.map(id => `#${id}`).join(' ')}（先派前置意图，再挂依赖）`)
       }
     }
-    const results = graphAddIntents(rt.task, items, { max: options.max })
+    // intentGuard 必须转发：漏掉时 model.addIntents 收到 undefined，'关闭'退化成'默认开'（N38）。
+    const results = graphAddIntents(rt.task, items, { max: options.max, intentGuard: options.intentGuard })
     const created = results.filter(r => r.id > 0).map(r => r.id)
     if (created.length > 0) {
       engine.addActivity(rt, {
@@ -72,8 +81,16 @@ export async function addIntents(engine, task, items, options = {}) {
 export function addHint(engine, task, texts) {
     const rt = engine.runtimeForTask(task)
     const added = []
-    for (const text of texts) {
-      const hint = graphAddHint(rt.task, text)
+    // 原版 hint 可携带 traffic_refs：条目可以是字符串，也可以是 {text, traffic_refs}。
+    const knownTraffic = new Set(loadTraffic(rt.task, 5000).map(row => Number(row.id)))
+    for (const entry of texts) {
+      const text = typeof entry === 'object' && entry !== null ? entry.text : entry
+      const refs = typeof entry === 'object' && entry !== null ? (entry.traffic_refs ?? entry.trafficRefs) : undefined
+      if (Array.isArray(refs) && refs.length > 0) {
+        const bad = trafficRefIds(refs).filter(id => !knownTraffic.has(id))
+        if (bad.length > 0) throw new Error(`hint 的 traffic_refs 引用了不存在的流量记录：${bad.map(id => `#${id}`).join(' ')}`)
+      }
+      const hint = graphAddHint(rt.task, text, refs)
       if (hint) added.push(hint)
     }
     if (added.length > 0) {
@@ -217,7 +234,10 @@ export async function recordFacts(engine, task, entries, intentId) {
     for (const entry of entries) {
       if (!String(entry?.summary ?? '').trim()) throw new Error('每条 fact 的 summary 都不能为空')
     }
-    await validateAnchors(engine, rt, { resourceIds: entries.flatMap(e => e.resourceIds ?? e.resource_ids ?? []) })
+    await validateAnchors(engine, rt, {
+      resourceIds: entries.flatMap(e => e.resourceIds ?? e.resource_ids ?? []),
+      assetIds: entries.flatMap(e => e.assetIds ?? e.asset_ids ?? []),
+    })
     // 证据硬门禁：outcome=found 必须能给得出证据（P0-3）；"看起来像"写成 inferred 而不是 found。
     for (const entry of entries) {
       if (entry?.outcome === 'found' && !String(entry.evidence ?? '').trim()) {
@@ -243,6 +263,7 @@ export async function recordFacts(engine, task, entries, intentId) {
         confidence: entry.confidence,
         outcome: entry.outcome,
         resourceIds: entry.resourceIds ?? entry.resource_ids,
+        assetIds: entry.assetIds ?? entry.asset_ids,
         intentId: targetId,
       })
       // 同文不同结局：保留新证据，并双向标注取代关系，报告里能看出结论被翻过。
@@ -281,7 +302,18 @@ export async function recordFinding(engine, task, input) {
     const rt = engine.runtimeForTask(task)
     const targetId = input.intentId ?? input.intent_id ?? null
     requireRunningIntent(rt.task, targetId)
-    await validateAnchors(engine, rt, { resourceIds: input.resourceIds ?? input.resource_ids })
+    const rawTraffic = input.trafficRefs ?? input.traffic_refs
+    const refIds = trafficRefIds(rawTraffic)
+    if (refIds.length > 0) {
+      const known = new Set(loadTraffic(rt.task, 5000).map(row => Number(row.id)))
+      const missing = refIds.filter(id => !known.has(id))
+      if (missing.length > 0) throw new Error(`traffic_refs 引用了不存在的流量记录：${missing.map(id => `#${id}`).join(' ')}（先用 artex_traffic_search 查真实 id）`)
+    }
+    const trafficRefs = normalizeTrafficRefs(rawTraffic)
+    await validateAnchors(engine, rt, {
+      resourceIds: input.resourceIds ?? input.resource_ids,
+      assetIds: input.assetIds ?? input.asset_ids,
+    })
     // 证据硬门禁：finding 必须有可复现证据（P0-3），不然只是"看着像"。
     if (!String(input.evidence ?? '').trim()) {
       throw new Error('report_finding 必须给 evidence：发现是已验证成果，需要可复现凭据（命令/回包/复现步骤）。没复现的请记为 inferred fact。')
@@ -300,7 +332,7 @@ export async function recordFinding(engine, task, input) {
       }
       if (!evidenceRefs.steps && !evidenceRefs.artifacts) evidenceRefs = undefined
     }
-    const finding = graphReportFinding(rt.task, { ...input, intentId: targetId, evidenceRefs })
+    const finding = graphReportFinding(rt.task, { ...input, intentId: targetId, evidenceRefs, trafficRefs })
     const role = engine.roleForIntent(task.id, finding.intentId)
     if (role) role.writes.findings += 1
     engine.addActivity(rt, {

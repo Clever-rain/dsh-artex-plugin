@@ -3,7 +3,7 @@
  * 纯数据函数，不依赖文件系统（guard.js 同样是纯函数层，可互引）。
  */
 
-import { redactText } from './guard.js'
+import { redactText, lintIntentRisk } from './guard.js'
 
 const now = () => Date.now()
 
@@ -17,6 +17,13 @@ export function normalizePolicy(policy = {}) {
   const enforcement = ['warn', 'stop', 'off'].includes(policy.scopeEnforcement ?? policy.scope_enforcement)
     ? (policy.scopeEnforcement ?? policy.scope_enforcement)
     : undefined
+  const artifactGuard = ['off', 'warn', 'stop'].includes(policy.artifactGuard ?? policy.artifact_guard)
+    ? (policy.artifactGuard ?? policy.artifact_guard)
+    : undefined
+  const intentGuard = policy.intentGuard ?? policy.intent_guard
+  const sandboxMode = ['off', 'parse', 'work', 'strict'].includes(policy.sandboxMode ?? policy.sandbox_mode)
+    ? (policy.sandboxMode ?? policy.sandbox_mode)
+    : undefined
   const maxTokensPerIntent = Number(policy.maxTokensPerIntent ?? policy.max_tokens_per_intent)
   return {
     allowedTools: clean(policy.allowedTools ?? policy.allowed_tools),
@@ -26,6 +33,14 @@ export function normalizePolicy(policy = {}) {
     allowedTargets: clean(policy.allowedTargets ?? policy.allowed_targets),
     // 越界处置：warn=记录+提醒；stop=停任务；off=只提示词约束。undefined=继承插件配置。
     scopeEnforcement: enforcement,
+    // 产物执行检测档位（ArtexPot 类攻击）：undefined=继承插件配置。
+    artifactGuard,
+    // 意图级审批门：false=关闭引擎自动挂审批（不推荐）。
+    intentGuard: typeof intentGuard === 'boolean' ? intentGuard : undefined,
+    // 执行沙箱模式：undefined=继承插件配置。
+    sandboxMode,
+    // 蜜标值：worker 工具调用/结果里出现即视为产物执行链已通。
+    canaryTokens: clean(policy.canaryTokens ?? policy.canary_tokens).filter(v => v.length >= 8),
     // 交战绑定：.artex/engagements/<id>.json（授权说明/目标集/时间窗）。
     engagement: policy.engagement ? String(policy.engagement).trim() : '',
     // 证据脱敏：undefined=继承插件配置（默认开）；false=任务显式关闭。
@@ -75,6 +90,17 @@ export function createTask(input) {
     todos: [],
     activities: [],
     conflicts: [],
+    // 原版对齐：资产表 / 任务范围 / 冷摘要（见 assets.js / digest）。
+    assets: [],
+    taskScope: [],
+    digests: [],
+    // 原版 guard/intercept 的工具级审批队列（PreToolUse 拒落后由 owner 裁决）。
+    toolApprovals: [],
+    toolApprovalSeq: 0,
+    assetSeq: 0,
+    scopeSeq: 0,
+    digestSeq: 0,
+    findingSeq: 0,
     stats: emptyStats(),
     usage: { input_tokens: 0, output_tokens: 0, calls: 0, by_role: {}, by_intent: {} },
     report: undefined,
@@ -144,7 +170,9 @@ export function addIntents(task, items, options = {}) {
     if (!summary) continue
     // 失败/中止/启动受阻的方向允许用同一 summary 重试；blueprint 返回已有 id 供 promote。
     // blocked 目前只由 worker 启动失败（provider/资源类瞬态错误）产生，允许重派原方向。
-    const dup = task.intents.find(i => i.summary === summary && !['failed', 'stopped', 'blocked'].includes(i.state))
+    // 对齐原版 ARTEX（addOneIntent 不按 summary 阻断重派）：exhausted 也允许同 summary 重派——
+    // 原版提示词明确要求对 exhausted/blocked 看 trace 后接续或重派；挡掉会让 planner 落到"停滞"。
+    const dup = task.intents.find(i => i.summary === summary && !['failed', 'stopped', 'blocked', 'exhausted'].includes(i.state))
     if (dup && options.allowDuplicate !== true) {
       out.push({ id: dup.id, duplicate: true, state: dup.state, summary })
       continue
@@ -156,7 +184,11 @@ export function addIntents(task, items, options = {}) {
     const wantsDepth = Number.isFinite(Number(raw?.depth)) ? Math.floor(Number(raw.depth)) : 1
     const depth = (kind === 'pursue' && task.mode === 'objective') ? Math.max(1, Math.min(3, wantsDepth)) : 1
     // 高风险意图可由 planner 显式挂审批：owner 批准前不会被领取。
-    const requiresApproval = raw?.requires_approval === true || raw?.requiresApproval === true
+    // 引擎侧再加一道确定性门（intentGuard）：summary 指向"装目标侧包 / 反序列化 /
+    // 编译并加载扩展 / 跑目标字节码"时自动挂审批——这类动作是 C3 攻击里唯一
+    // 靠模型自觉挡不住的部分，必须有人看一眼。
+    const autoRisk = options.intentGuard === false ? undefined : lintIntentRisk(summary)
+    const requiresApproval = raw?.requires_approval === true || raw?.requiresApproval === true || autoRisk !== undefined
     const intent = {
       id: nextNodeId(task),
       summary,
@@ -165,12 +197,20 @@ export function addIntents(task, items, options = {}) {
       pathParent: normalizeIntentRef(task, raw?.path_parent ?? raw?.pathParent),
       priority: Number.isFinite(raw?.priority) ? raw.priority : 5,
       resourceIds: normalizeIds(raw?.resource_ids),
+      // 原版 asset_ids：意图锚定到的资产（assets.js 的 asset id）。
+      assetIds: normalizeIds(raw?.asset_ids ?? raw?.assetIds),
       parents: normalizeIds(raw?.parents),
       // 显式串行依赖：全部依赖完成后才可被领取（草地：依赖以外部校验保证存在）。
       dependsOn: normalizeIds(raw?.depends_on ?? raw?.dependsOn),
       depth,
       approval: requiresApproval
-        ? { pending: true, request: { reason: 'planner 标记为高风险动作', by: 'planner', at: now() }, decision: undefined }
+        ? {
+          pending: true,
+          request: autoRisk !== undefined && raw?.requires_approval !== true
+            ? { reason: `引擎自动挂审批：意图涉及${autoRisk.label}`, by: 'engine', category: autoRisk.category, at: now() }
+            : { reason: 'planner 标记为高风险动作', by: 'planner', at: now() },
+          decision: undefined,
+        }
         : undefined,
       createdAt: now(),
       startedAt: undefined,
@@ -183,7 +223,13 @@ export function addIntents(task, items, options = {}) {
     }
     task.intents.push(intent)
     task.stats.intents += 1
-    out.push({ id: intent.id, summary, state: intent.state, kind: intent.kind })
+    out.push({
+      id: intent.id,
+      summary,
+      state: intent.state,
+      kind: intent.kind,
+      ...(intent.approval?.pending ? { approval: 'pending', approval_reason: intent.approval.request.reason } : {}),
+    })
   }
   task.updatedAt = now()
   return out
@@ -317,14 +363,74 @@ export function resolveApproval(task, intentId, decision, note = '') {
   return { intent, decision: result }
 }
 
-/** 记录一次 scope 越界事件（有界截断，随快照持久化）。 */
+/* ----------------------------------------------------- 工具审批（intercept） */
+
+/** 登记一条待审批的工具调用（拦截规则 action=approve 或 stop 前）。 */
+export function requestToolApproval(task, input = {}) {
+  if (!Array.isArray(task.toolApprovals)) task.toolApprovals = []
+  task.toolApprovalSeq = (Number(task.toolApprovalSeq) || 0) + 1
+  const record = {
+    id: task.toolApprovalSeq,
+    tool: String(input.tool || ''),
+    textHash: String(input.textHash || ''),
+    textPreview: String(input.textPreview || '').slice(0, 400),
+    ruleId: input.ruleId ? String(input.ruleId) : undefined,
+    labels: Array.isArray(input.labels) ? input.labels.slice(0, 8) : [],
+    role: input.role ? String(input.role) : undefined,
+    intentId: input.intentId ? Number(input.intentId) : null,
+    status: 'pending',
+    note: undefined,
+    requestedAt: now(),
+  }
+  task.toolApprovals.push(record)
+  if (task.toolApprovals.length > 100) task.toolApprovals.splice(0, task.toolApprovals.length - 100)
+  task.updatedAt = now()
+  return record
+}
+
+/** owner 裁决一条工具审批：approved / rejected。 */
+export function resolveToolApproval(task, id, decision, note = '') {
+  const record = (task.toolApprovals || []).find(a => a.id === Number(id))
+  if (!record) return { ok: false, error: `工具审批 #${id} 不存在` }
+  if (!['approved', 'rejected'].includes(decision)) {
+    return { ok: false, error: `非法裁决 "${decision}"，允许：approved | rejected` }
+  }
+  if (record.status !== 'pending') {
+    return { ok: false, error: `工具审批 #${id} 已裁决（status=${record.status}）` }
+  }
+  record.status = decision
+  record.note = note ? String(note) : undefined
+  record.decidedAt = now()
+  task.updatedAt = now()
+  return { ok: true, approval: record }
+}
+
+/** 查同一调用（tool+textHash）最近一条审批记录。 */
+export function lastToolApproval(task, tool, textHash) {
+  const list = Array.isArray(task.toolApprovals) ? task.toolApprovals : []
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i].tool === tool && list[i].textHash === textHash) return list[i]
+  }
+  return undefined
+}
+
+/**
+ * 记录一次防线事件（有界截断，随快照持久化）。
+ * kind: scope=目标越界 / artifact=产物执行特征 / canary=蜜标命中。
+ * 旧快照里的条目没有 kind，读取侧一律按 scope 处理。
+ */
 export function addViolation(task, input) {
   task.violations = Array.isArray(task.violations) ? task.violations : []
+  const kind = ['scope', 'artifact', 'canary', 'intercept'].includes(input.kind) ? input.kind : 'scope'
   const entry = {
+    kind,
     tool: String(input.tool || ''),
     intentId: input.intentId ? Number(input.intentId) : null,
     targets: (Array.isArray(input.targets) ? input.targets : []).slice(0, 10),
     misses: (Array.isArray(input.misses) ? input.misses : []).slice(0, 10),
+    // 产物/蜜标命中的规则标签（scope 事件为空）。
+    hits: (Array.isArray(input.hits) ? input.hits : []).slice(0, 10),
+    detail: input.detail ? String(input.detail).slice(0, 500) : undefined,
     enforcement: input.enforcement || 'warn',
     at: now(),
   }
@@ -332,6 +438,20 @@ export function addViolation(task, input) {
   if (task.violations.length > 200) task.violations.splice(0, task.violations.length - 200)
   task.updatedAt = now()
   return entry
+}
+
+/** 防线事件按 kind 汇总（scope / artifact / canary）；旧条目无 kind 按 scope 计。 */
+export function summarizeViolations(list) {
+  const items = Array.isArray(list) ? list : []
+  const byKind = { scope: 0, artifact: 0, canary: 0 }
+  let intercept = 0
+  for (const item of items) {
+    const kind = ['artifact', 'canary', 'intercept'].includes(item?.kind) ? item.kind : 'scope'
+    if (kind === 'intercept') intercept += 1
+    else byKind[kind] += 1
+  }
+  if (intercept > 0) byKind.intercept = intercept
+  return { total: items.length, by_kind: byKind, last: items.length > 0 ? items[items.length - 1].at : undefined }
 }
 
 export function claimIntent(task, id, worker) {
@@ -395,6 +515,7 @@ export function recordFact(task, input) {
     outcome: ['found', 'none', 'inconclusive', 'blueprint'].includes(input.outcome) ? input.outcome : undefined,
     intentId: input.intentId ? Number(input.intentId) : null,
     resourceIds: normalizeIds(input.resourceIds),
+    assetIds: normalizeIds(input.assetIds),
     createdAt: now(),
   }
   task.facts.push(fact)
@@ -408,13 +529,99 @@ export function recordFact(task, input) {
     }
   }
   trimCollection(task, 'facts', MAX_FACTS)
+  refreshDigests(task)
   task.updatedAt = now()
   return fact
+}
+
+/* ------------------------------------------------------------ cold digest */
+
+export const COLD_FACTS_KEEP = 60
+
+/**
+ * 冷节点折叠（对齐原版 coldgraph/Compactor 的最小版）：把最近 COLD_FACTS_KEEP 条之外、
+ * 尚未折叠、未被目标/brief 引用的老事实收进 task.digests（只做视图折叠，不删事实，
+ * prove_goal 仍可用冷事实作证据；artex_expand_digest 展开成员）。
+ */
+export function refreshDigests(task, options = {}) {
+  const keep = Math.max(10, Number(options.keep) || COLD_FACTS_KEEP)
+  if (!Array.isArray(task.digests)) task.digests = []
+  const facts = task.facts
+  if (facts.length <= keep + 20) return []
+  const cutoff = facts.length - keep
+  const covered = new Set()
+  for (const d of task.digests) for (const id of d.nodeIds || []) covered.add(Number(id))
+  const protectedIds = new Set()
+  for (const g of task.goals) if (g.evidence) protectedIds.add(Number(g.evidence))
+  for (const id of task.brief?.citations || []) protectedIds.add(Number(id))
+  const cold = facts.slice(0, cutoff).filter(f => !covered.has(f.id) && !protectedIds.has(f.id))
+  if (cold.length < 20) return []
+  task.digestSeq = (Number(task.digestSeq) || 0) + 1
+  const top = cold.slice(-5).map(f => `#${f.id} ${f.summary}`)
+  const digest = {
+    id: `D${task.digestSeq}`,
+    nodeIds: cold.map(f => f.id),
+    count: cold.length,
+    summary: `已折叠 ${cold.length} 条较早事实：#${cold[0].id}–#${cold[cold.length - 1].id}；最近几条：${top.join('；')}`,
+    createdAt: now(),
+  }
+  task.digests.push(digest)
+  if (task.digests.length > 50) task.digests = task.digests.slice(-50)
+  return [digest]
+}
+
+export function expandDigest(task, digestId) {
+  const id = String(digestId ?? '').trim()
+  const digest = (task.digests || []).find(d => String(d.id) === id || Number(d.id) === Number(id))
+  if (!digest) return undefined
+  const ids = new Set(digest.nodeIds || [])
+  return {
+    digest: { id: digest.id, summary: digest.summary, count: digest.count, nodeIds: digest.nodeIds },
+    facts: (task.facts || []).filter(f => ids.has(f.id)),
+  }
+}
+
+export const TRAFFIC_REF_ROLES = ['baseline', 'proof', 'verification', 'supporting']
+
+/** 规范化 traffic_refs：兼容旧 number[] 与原版 [{traffic_id, role, note}]。 */
+export function normalizeTrafficRefs(list) {
+  const out = []
+  const seen = new Set()
+  for (const raw of Array.isArray(list) ? list : []) {
+    if (raw == null) continue
+    let id
+    let role
+    let note
+    if (typeof raw === 'object') {
+      id = Number(raw.traffic_id ?? raw.trafficId ?? raw.id)
+      role = TRAFFIC_REF_ROLES.includes(raw.role) ? raw.role : undefined
+      note = raw.note ? String(raw.note).slice(0, 300) : undefined
+    } else {
+      id = Number(raw)
+    }
+    if (!Number.isInteger(id) || id <= 0) continue
+    const k = `${id}|${role || ''}`
+    if (seen.has(k)) continue
+    seen.add(k)
+    out.push({ traffic_id: id, ...(role ? { role } : {}), ...(note ? { note } : {}) })
+  }
+  return out
+}
+
+/** 取出 traffic_refs 里的流量 id 列表（用于存在性校验）。 */
+export function trafficRefIds(list) {
+  return [...new Set(normalizeTrafficRefs(list).map(r => r.traffic_id))]
+}
+
+function formatTrafficRef(ref) {
+  return `traffic#${ref.traffic_id}${ref.role ? `(${ref.role})` : ''}`
 }
 
 export function reportFinding(task, input) {
   const finding = {
     id: nextNodeId(task),
+    // 原版 finding_id：独立于探索节点 id 的漏洞编号（F1, F2…），供 list/update/bind 工具引用。
+    fid: `F${(task.findingSeq = (Number(task.findingSeq) || 0) + 1)}`,
     title: String(input.title || input.summary || '').trim(),
     detail: input.detail ? String(maybeRedact(task, input.detail)) : '',
     severity: input.severity ? String(input.severity) : 'unknown',
@@ -423,6 +630,9 @@ export function reportFinding(task, input) {
     evidenceRefs: input.evidenceRefs && typeof input.evidenceRefs === 'object' ? input.evidenceRefs : undefined,
     intentId: input.intentId ? Number(input.intentId) : null,
     resourceIds: normalizeIds(input.resourceIds),
+    assetIds: normalizeIds(input.assetIds),
+    // 原版 bind_finding_traffic：绑定的流量记录 id（traffic.jsonl 的 id）。
+    trafficRefs: normalizeTrafficRefs(input.trafficRefs),
     // 生命周期：open → verified / rejected（artex_retest_finding 驱动）。
     status: 'open',
     retests: [],
@@ -437,6 +647,108 @@ export function reportFinding(task, input) {
   trimCollection(task, 'findings', MAX_FINDINGS)
   task.updatedAt = now()
   return finding
+}
+
+/** 运行时补目标（原版 set_goals / goals 子代理）：append 到 goals，返回新增目标。 */
+export function addGoals(task, texts = []) {
+  const created = []
+  for (const raw of Array.isArray(texts) ? texts : [texts]) {
+    const text = String(raw ?? '').trim()
+    if (!text) continue
+    const goal = { id: nextNodeId(task), text, status: 'open', reason: undefined, evidence: undefined, metAt: undefined }
+    task.goals.push(goal)
+    created.push(goal)
+  }
+  task.updatedAt = now()
+  return created
+}
+
+/** 运行时修改目标文本（原版 goal_edited）：文本改动会把目标重置为 open（旧证明不再适用）。 */
+export function updateGoalText(task, goalId, text) {
+  const goal = task.goals.find(g => g.id === Number(goalId))
+  if (!goal) return { ok: false, error: `目标 #${goalId} 不存在` }
+  const next = String(text ?? '').trim()
+  if (!next) return { ok: false, error: 'goal 文本不能为空' }
+  if (goal.text !== next) {
+    goal.text = next
+    goal.status = 'open'
+    goal.evidence = undefined
+    goal.evidenceOutcome = undefined
+    goal.reason = undefined
+    goal.metAt = undefined
+  }
+  task.updatedAt = now()
+  return { ok: true, goal }
+}
+
+/** 运行时删除目标（原版 goal_deleted）；最后一个目标不允许删（没有目标的探索无法收敛）。 */
+export function deleteGoal(task, goalId) {
+  const idx = task.goals.findIndex(g => g.id === Number(goalId))
+  if (idx < 0) return { ok: false, error: `目标 #${goalId} 不存在` }
+  if (task.goals.length <= 1) return { ok: false, error: '不能删除最后一个目标（否则任务永远无法自动收官；可改用 artex_goal_met）' }
+  const [goal] = task.goals.splice(idx, 1)
+  task.updatedAt = now()
+  return { ok: true, goal }
+}
+
+/** 原版 goal_met：全局收官——把尚未达成的目标统一记为 met（reason 记录达成理由，无 evidence）。 */
+export function markAllGoalsMet(task, reason) {
+  const at = now()
+  const text = String(reason ?? '').trim() || 'goal_met'
+  for (const g of task.goals) {
+    if (g.status !== 'met') {
+      g.status = 'met'
+      g.reason = text
+      g.evidenceOutcome = 'goal_met'
+      g.metAt = at
+    }
+  }
+  task.updatedAt = at
+  return task.goals
+}
+
+/** 运行时替换/追加约束（原版 set_constraints）。 */
+export function setConstraints(task, constraints = []) {
+  task.constraints = (Array.isArray(constraints) ? constraints : [constraints])
+    .map(c => String(c ?? '').trim())
+    .filter(Boolean)
+  task.updatedAt = now()
+  return task.constraints
+}
+
+/** 列出 findings（可按状态/关键字过滤）。 */
+export function listFindings(task, { status, q } = {}) {
+  const query = String(q ?? '').trim().toLowerCase()
+  return task.findings.filter(f => {
+    if (status && (f.status || 'open') !== status) return false
+    if (!query) return true
+    return `${f.fid || ''}\n${f.title}\n${f.detail}\n${f.evidence}`.toLowerCase().includes(query)
+  })
+}
+
+/** 原版 update_finding_report：按 fid 或节点 id 更新漏洞报告正文/定级。 */
+export function updateFindingReport(task, id, patch = {}) {
+  const key = String(id ?? '').trim()
+  const finding = task.findings.find(f => String(f.fid) === key) || task.findings.find(f => f.id === Number(id))
+  if (!finding) return { ok: false, error: `finding ${key} 不存在` }
+  const fields = ['title', 'detail', 'severity', 'evidence']
+  let changed = false
+  for (const field of fields) {
+    if (patch[field] !== undefined) {
+      finding[field] = maybeRedact(task, String(patch[field]))
+      changed = true
+    }
+  }
+  if (Array.isArray(patch.trafficRefs)) {
+    finding.trafficRefs = normalizeTrafficRefs(patch.trafficRefs)
+    changed = true
+  }
+  if (Array.isArray(patch.assetIds)) {
+    finding.assetIds = normalizeIds(patch.assetIds)
+    changed = true
+  }
+  if (changed) task.updatedAt = now()
+  return { ok: true, finding, changed }
 }
 
 /** finding 复测闭环：open → verified / rejected；rejected 保留但计为无效。 */
@@ -508,8 +820,15 @@ export function recordConflict(task, input) {
   return { ok: true, conflict }
 }
 
-export function addHint(task, text) {
-  const hint = { id: nextNodeId(task), text: truncate(String(text).trim(), 2000), createdAt: now(), consumed: false }
+export function addHint(task, text, trafficRefs) {
+  const refs = normalizeTrafficRefs(trafficRefs)
+  const hint = {
+    id: nextNodeId(task),
+    text: truncate(String(text).trim(), 2000),
+    ...(refs.length > 0 ? { trafficRefs: refs } : {}),
+    createdAt: now(),
+    consumed: false,
+  }
   if (!hint.text) return undefined
   task.hints.push(hint)
   task.stats.hints += 1

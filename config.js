@@ -3,14 +3,16 @@
  * 不导出 Config schema（bundle 无外部依赖），但未知键、非法枚举、非数字值都会被显式告警。
  */
 
+import { SANDBOX_DEFAULTS, normalizeSandbox } from './sandbox/index.js'
+
 export const DEFAULTS = {
   /** ctx.subagents provider；默认 in-process spawn。 */
   provider: 'spawn',
   /** 任务内 worker 并发（ARTEX 默认 3）。 */
   maxWorkers: 3,
-  /** 规划轮次上限（安全阀，ARTEX 本身不限轮）。 */
-  maxRounds: 24,
-  /** 连续「规划后仍然无任何可执行方向」的次数上限。 */
+  /** 规划轮次上限（安全阀；0=不限，对齐原版 ARTEX 的 plannerLoop）。 */
+  maxRounds: 0,
+  /** 连续空转提醒阈值（仅用于停摆提示/统计；0 意图不再终止任务，对齐 ARTEX）。 */
   maxStalls: 2,
   /** 图变动合并窗口（ARTEX 800ms）。 */
   debounceMs: 800,
@@ -60,6 +62,15 @@ export const DEFAULTS = {
   indexPath: undefined,
   /** scope 越界默认处置：warn=记录并提醒 worker；stop=停止任务；off=只提示词约束。 */
   scopeEnforcement: 'warn',
+  /**
+   * 产物执行检测（ArtexPot 类"产物即代码"攻击）：off|warn|stop。
+   * warn=记录 + 提醒 worker；stop=命中即停任务。检测在工具调用事件上做，不是执行前拦截。
+   */
+  artifactGuard: 'warn',
+  /** 意图级确定性审批门：summary 命中"装包/反序列化/编译扩展/跑字节码"时自动挂审批。 */
+  intentGuard: true,
+  /** 蜜标值（owner 在环境里放假凭据时填）：worker 读到即视为产物执行链已通，直接停任务。 */
+  canaryTokens: [],
   /** 证据写回默认脱敏（口令/token/私钥等值打码，任务可用 redact_evidence:false 关闭）。 */
   redactEvidence: true,
   /** 任务启动时检测 .artex 是否被 git 追踪并自动补 .gitignore。 */
@@ -68,12 +79,25 @@ export const DEFAULTS = {
   maxTokensPerIntent: 0,
   /** 是否要求任务必须绑定 engagement（false=可选绑定）。 */
   requireEngagement: false,
+  /** 执行沙箱：mode=off|parse|work|strict；后端与限额见 sandbox/index.js。 */
+  sandbox: { ...SANDBOX_DEFAULTS },
+  /** 记录型流量代理（对齐原版 traffic/）：每任务本地监听 + 自签 CA MITM，写 <outDir>/traffic.jsonl。 */
+  trafficRecord: true,
+  /** 单条流量记录请求/响应正文截断上限（字符）。 */
+  trafficBodyLimit: 65536,
+  /** traffic.jsonl 行数达到该值轮转为 traffic-<ts>.jsonl 归档（保留最近 3 份，原版 archive/reclaim 的轻量版）。 */
+  trafficMaxLines: 5000,
+  /** 可配置拦截规则（对齐原版 guard/intercept）：[{ id, label, pattern, tools?, action: 'warn'|'stop'|'approve', severity? }]。 */
+  interceptRules: [],
+  /** 总是先起 goals 子代理把目标拆成可核验结果并登记范围（对齐原版 goals agent；显式给 goals 时子代理会拿到它们作参考）。false 关闭。 */
+  goalsAgent: true,
 }
 
 const ENUMS = {
   mode: ['objective', 'audit'],
   viewMode: ['planner', 'hybrid', 'analyst'],
   scopeEnforcement: ['warn', 'stop', 'off'],
+  artifactGuard: ['off', 'warn', 'stop'],
 }
 
 /**
@@ -107,6 +131,20 @@ export function normalizeConfig(raw = {}, logger) {
     }
     if (key === 'provider' || key === 'indexPath') {
       config[key] = String(value)
+      continue
+    }
+    if (key === 'sandbox') {
+      config.sandbox = normalizeSandbox(value, logger)
+      continue
+    }
+    if (key === 'canaryTokens') {
+      const list = (Array.isArray(value) ? value : [value])
+        .map(v => String(v).trim())
+        .filter(v => v.length >= 8)
+      if (list.length !== (Array.isArray(value) ? value.length : 1)) {
+        warnings.push('配置 canaryTokens 里过短的值（<8 字符）已忽略')
+      }
+      config[key] = list
       continue
     }
     config[key] = value

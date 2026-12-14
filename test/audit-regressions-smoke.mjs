@@ -623,6 +623,8 @@ try {
       async startActivation(spec) {
         const childId = `n30-child-${++n30seq}`
         const isPlanner = spec.label.includes('planner')
+        // 原版对齐：goals 子代理（ARTEX goals · 目标拆解）不参与 planner/worker 仿真，直接返回。
+        if (String(spec.label || '').startsWith('ARTEX goals')) return { childId, result: Promise.resolve({ output: [{ type: 'text', text: 'goals ok' }], stopReason: 'completed' }), dispose: async () => undefined }
         const result = new Promise((resolve) => {
           setTimeout(() => {
             const role = e30.roles.get(childId)
@@ -1149,10 +1151,10 @@ try {
     assert.equal(noAgent.kind, 'error', '缺会话 id 必须报错而不是写到空键')
   }
 
-  // N48：presenter 卡片——全部 artex_* 标题带 🧭 前缀；25 个工具都有中文标签（不回退裸名）
+  // N48：presenter 卡片——全部 artex_* 标题带 🧭 前缀；41 个工具都有中文标签（不回退裸名）
   {
     const names = createTools({ engine: { roleOf: () => undefined }, config: DEFAULTS }).map(t => t.name)
-    assert.equal(names.length, 25)
+    assert.equal(names.length, 51)
     for (const name of names) {
       const def = artifact({ name, description: 'x', parameters: { type: 'object' }, execute: async () => '' })
       const view = def.presentCall({ goal: 'g' })
@@ -1270,3 +1272,4 @@ try {
     }
   }
 }
+

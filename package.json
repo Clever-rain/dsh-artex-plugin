@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-artex",
-  "version": "1.1.0",
+  "version": "1.5.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -50,11 +50,13 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "sandbox/*"
   ],
   "scripts": {
-    "test": "node test/graph-smoke.mjs && node test/engine-smoke.mjs && node test/modes-smoke.mjs && node test/persistence-smoke.mjs && node test/security-smoke.mjs && node test/audit-regressions-smoke.mjs && node test/status-output-smoke.mjs && node test/view-api-smoke.mjs && node test/roadmap-smoke.mjs",
-    "bench": "node test/prompt-size.mjs"
+    "test": "node test/graph-smoke.mjs && node test/engine-smoke.mjs && node test/modes-smoke.mjs && node test/persistence-smoke.mjs && node test/security-smoke.mjs && node test/audit-regressions-smoke.mjs && node test/status-output-smoke.mjs && node test/view-api-smoke.mjs && node test/roadmap-smoke.mjs && node test/sandbox-smoke.mjs && node test/hardening-smoke.mjs && node test/parity-smoke.mjs",
+    "bench": "node test/prompt-size.mjs",
+    "test:sandbox-it": "node test/sandbox-integration.mjs"
   },
   "dsh": {
     "bundle": {

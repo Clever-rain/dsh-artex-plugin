@@ -360,6 +360,14 @@ export class TaskStore {
   }
 
   /**
+   * 等在途写入链收敛（appendActivity/appendEvidence 的 promise 串）。
+   * 卸载/换工作区前调用：否则 rm 目标目录时会与最后一次 append 撞车（ENOTEMPTY）。
+   */
+  async settle() {
+    await Promise.allSettled([...this.paths.values()])
+  }
+
+  /**
    * 任务终态后回收该任务的内存写入状态（promise 链 / 已写 id 集 / 字节计数），
    * 磁盘快照与 JSONL 保留，之后仍可 load 复载（会重建这些条目）。
    */

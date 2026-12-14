@@ -26,6 +26,8 @@ export const TOOL_NAMES = [
   'artex_record_fact',
   'artex_report_finding',
   'artex_add_resource',
+  'artex_exec',
+  'artex_parse',
   'artex_set_analysis',
   'artex_record_conflict',
   'artex_retract_fact',
@@ -33,6 +35,30 @@ export const TOOL_NAMES = [
   'artex_coverage_report',
   'artex_request_approval',
   'artex_resolve_approval',
+  'artex_add_assets',
+  'artex_list_assets',
+  'artex_add_task_scope',
+  'artex_list_untested_assets',
+  'artex_set_goals',
+  'artex_set_constraints',
+  'artex_steer_work',
+  'artex_kill_work',
+  'artex_traffic_search',
+  'artex_traffic_get',
+  'artex_list_findings',
+  'artex_update_finding_report',
+  'artex_expand_digest',
+  'artex_export_report',
+  'artex_resolve_tool_approval',
+  'artex_goal_met',
+  'artex_list_facts',
+  'artex_get_worker_output',
+  'artex_update_goal',
+  'artex_delete_goal',
+  'artex_get_finding_traffic',
+  'artex_bind_finding_traffic',
+  'artex_list_companies',
+  'artex_add_company_scope',
 ]
 
 /** 每个角色允许调用的 artex 工具（读工具可被多个角色共享）。 */
@@ -42,28 +68,87 @@ export const ROLE_ALLOW = {
     'artex_set_brief', 'artex_add_intent', 'artex_promote_intent',
     'artex_prove_goal', 'artex_set_todos', 'artex_plan',
     'artex_retract_fact', 'artex_coverage_report', 'artex_retest_finding',
+    // 原版 planner 工具面：kill_work/steer_work、资产、任务范围、未测资产、流量检索。
+    'artex_add_assets', 'artex_list_assets', 'artex_add_task_scope', 'artex_list_untested_assets',
+    'artex_steer_work', 'artex_kill_work',
+    'artex_traffic_search', 'artex_traffic_get', 'artex_list_findings', 'artex_expand_digest',
+    // 原版 PlannerTools 含 add_finding / goal_met / update_goal，以及分页读、公司列表。
+    'artex_report_finding', 'artex_goal_met', 'artex_update_goal', 'artex_list_facts', 'artex_get_worker_output',
+    'artex_get_finding_traffic', 'artex_list_companies',
   ],
   worker: [
     'artex_graph_overview', 'artex_node_detail', 'artex_trace',
     'artex_record_fact', 'artex_report_finding', 'artex_add_resource',
     'artex_record_conflict', 'artex_coverage_report',
     'artex_request_approval',
+    // 原版 worker 工具面：资产登记/列表、流量检索、发现列表/更新。
+    'artex_add_assets', 'artex_list_assets', 'artex_list_untested_assets',
+    'artex_traffic_search', 'artex_traffic_get', 'artex_list_findings', 'artex_update_finding_report',
+    'artex_list_facts', 'artex_get_worker_output', 'artex_get_finding_traffic', 'artex_bind_finding_traffic', 'artex_list_companies',
+    // 沙箱启用后，worker 的执行只走这两个工具（宿主执行工具被 toolFilter 收掉）。
+    'artex_exec', 'artex_parse',
   ],
   analyst: [
     'artex_graph_overview', 'artex_node_detail', 'artex_trace',
     'artex_set_analysis', 'artex_record_conflict', 'artex_coverage_report',
+    'artex_list_assets', 'artex_list_untested_assets', 'artex_list_findings', 'artex_traffic_search', 'artex_traffic_get', 'artex_expand_digest',
+    'artex_list_facts', 'artex_get_worker_output', 'artex_get_finding_traffic', 'artex_list_companies',
   ],
   // 独立验证者：只验证单条 finding，不参与规划（P1-8：防止角色膨胀）。
   verifier: [
     'artex_graph_overview', 'artex_node_detail', 'artex_trace',
     'artex_record_fact', 'artex_retest_finding', 'artex_coverage_report',
+    'artex_add_assets', 'artex_list_assets', 'artex_traffic_search', 'artex_traffic_get',
+    'artex_list_findings', 'artex_update_finding_report', 'artex_expand_digest',
+    'artex_list_facts', 'artex_get_worker_output', 'artex_get_finding_traffic', 'artex_bind_finding_traffic', 'artex_list_companies',
+    'artex_exec', 'artex_parse',
   ],
+  // 原版 goals 子代理：把任务描述拆成可核验目标并登记测试范围。
+  goals: ['artex_graph_overview', 'artex_node_detail', 'artex_set_goals', 'artex_add_task_scope', 'artex_add_assets', 'artex_list_assets'],
 }
 
 /** 该角色应被 toolFilter 收掉的工具（只列 artex_*，内置工具不受影响）。 */
 export function denyForRole(role, toolNames = TOOL_NAMES) {
   const allow = new Set(ROLE_ALLOW[role] || [])
   return toolNames.filter(name => !allow.has(name))
+}
+
+/**
+ * 交互 / 会话控制类宿主工具：ARTEX 子会话（planner/worker/analyst/verifier）一律禁用。
+ * 子会话不是"和用户对话的助手"——向用户提问会让本轮挂住，之后引擎按"没有可执行意图"判停滞
+ * 并自行终止任务（这正是 dsh-artex-plugin 与 ARTEX 原版最明显的 autonomie 差距）；
+ * 派生代理/给别的会话发消息/改日程同样绕过了编排。只读认知角色（planner/analyst）
+ * 连宿主读写/执行工具也不给，真正对齐"规划者不动手"。
+ */
+export const ROLE_HOST_DENY = [
+  'ask_user_question', 'present', 'send_message', 'interrupt_agent',
+  'subagent', 'subagent_fork', 'subagent_codex', 'subagent_claude_code', 'spawn_teammate',
+  'team_task_create', 'team_task_update', 'team_task_get', 'team_task_list',
+  'schedule_create', 'schedule_update', 'schedule_delete',
+  'list_agents', 'wait_agent', 'job_kill',
+]
+
+/** 纯决策角色：除 ROLE_ALLOW 的 artex_* 工具外，只放行下面与 ARTEX 原版对齐的宿主工具。 */
+export const COGNITIVE_ROLES = new Set(['planner', 'analyst', 'goals'])
+
+/**
+ * 原版 ARTEX 的 planner 工具面 = PlannerTools() + actool.DefaultTools()
+ * （Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash，提示词允许开局做 ≤3 次只读探测）。
+ * 这里给 DSH planner 同名同款的宿主读写/执行工具；交互类（ask_user_question 等）仍由
+ * ROLE_HOST_DENY 拦截。analyst 只读，给 read/glob/grep。
+ */
+export const PLANNER_HOST_TOOLS = [
+  'read', 'glob', 'grep', 'bash', 'pwsh',
+  'terminal_open', 'terminal_send', 'terminal_close', 'terminal_read',
+  'write', 'edit', 'apply_patch',
+]
+export const ANALYST_HOST_TOOLS = ['read', 'glob', 'grep']
+
+/** 该角色可用的宿主工具白名单（仅对 COGNITIVE_ROLES 生效；worker/verifier 不受白名单约束）。 */
+export function hostAllowForRole(role) {
+  if (role === 'planner') return PLANNER_HOST_TOOLS
+  if (role === 'analyst') return ANALYST_HOST_TOOLS
+  return undefined
 }
 
 /**
@@ -85,6 +170,7 @@ export const HOST_WRITE_TOOL_NAMES = [
 /** 计算任务策略 toolFilter deny：read_only/allowed_tools 之外的写类宿主工具；artex_* 走角色白名单。 */
 export function policyDenyForTask(policy = {}, role, toolNames = TOOL_NAMES) {
   const denied = new Set(denyForRole(role, toolNames))
+  for (const name of ROLE_HOST_DENY) denied.add(name)
   const allow = new Set((policy.allowedTools || []).map(n => String(n).trim()).filter(Boolean))
   if (policy.readOnly === true) {
     for (const name of HOST_WRITE_TOOL_NAMES) {
@@ -100,6 +186,75 @@ export function policyDenyForTask(policy = {}, role, toolNames = TOOL_NAMES) {
     }
   }
   return [...denied]
+}
+
+/**
+ * 沙箱模式要收掉的宿主执行工具。沙箱一旦启用，worker 只能通过 artex_exec /
+ * artex_parse 动手；这几个名字覆盖 DSH 各 preset 的 shell 与派生子会话入口，
+ * 收掉不存在的名字是无害 no-op。
+ */
+export const SANDBOX_EXEC_DENY = [
+  'pwsh', 'bash', 'run_code',
+  'terminal_open', 'terminal_send', 'terminal_close', 'terminal_signal',
+  'workflow', 'ralph',
+  'subagent', 'subagent_fork', 'subagent_codex', 'subagent_claude_code',
+  'spawn_teammate', 'send_message', 'interrupt_agent',
+  'plugin_manager', 'plugin_market', 'create_worktree', 'working_directory',
+  'team_task_create', 'team_task_update', 'team_task_get',
+  'schedule_create', 'schedule_update', 'schedule_delete',
+  'create_goal', 'update_goal', 'record_goal',
+  'dsh_browser_execute',
+]
+
+/** strict 模式额外收掉文件读写：让凭据与产物只能走沙箱，不在宿主暴露。 */
+export const SANDBOX_FS_DENY = ['read', 'write', 'edit', 'read_image', 'apply_patch', 'str_replace_editor', 'glob', 'grep']
+
+/**
+ * 沙箱模式的 deny 清单。
+ * - parse：只收执行工具（解析走 artex_parse）；
+ * - work：同 parse（工作执行走 artex_exec，文件读写仍在宿主）；
+ * - strict：连文件读写一起收，凭据读不到、产物只经 artex_parse。
+ */
+export function sandboxDenyForMode(mode) {
+  if (mode === 'off' || mode === undefined) return []
+  if (mode === 'strict') return [...SANDBOX_EXEC_DENY, ...SANDBOX_FS_DENY]
+  return [...SANDBOX_EXEC_DENY]
+}
+
+/**
+ * 子会话的工具边界（DSH 0.3 起 subagent 启动不再接受 toolFilter）：
+ * 角色收掉的 artex 工具与任务沙箱收掉的宿主工具，在调用入口拒绝。
+ * @returns 拒绝原因；undefined 表示不是子会话或不在 deny 清单里。
+ */
+export function guardDenialForExecution(engine, execution) {
+  const agentId = execution?.agent?.id
+  const name = execution?.name
+  if (agentId === undefined || typeof name !== 'string') return undefined
+  const role = typeof engine?.roleOf === 'function' ? engine.roleOf(String(agentId)) : undefined
+  if (!role) return undefined
+  const rt = engine?.tasks?.get?.(role.taskId)
+  if (!rt || !rt.task) return undefined
+  // 纯决策角色：放行白名单里的 artex_* 工具 + 原版同款宿主工具（planner: 读/写/执行，用于少量只读探测；
+  // analyst: 只读）。其余宿主工具（尤其 ask_user_question/present/subagent 等交互类）一律拒绝。
+  if (COGNITIVE_ROLES.has(role.role)) {
+    const artexAllowed = (ROLE_ALLOW[role.role] || []).includes(name)
+    const hostAllowed = (hostAllowForRole(role.role) || []).includes(name)
+    if (!artexAllowed && !hostAllowed) {
+      return `工具 ${name} 在 ${role.role} 会话不可用：${role.role} 只允许白名单内的 artex_* 工具与原版同款的只读/基础宿主工具`
+    }
+  }
+  if (ROLE_HOST_DENY.includes(name)) {
+    return `工具 ${name} 在 ${role.role} 子会话不可用：子会话不得向用户提问、派生代理或控制其它会话`
+  }
+  let denied
+  try {
+    denied = engine.denyForTask(rt.task, role.role)
+  } catch {
+    return undefined
+  }
+  if (!Array.isArray(denied) || !denied.includes(name)) return undefined
+  const mode = typeof engine.sandboxMode === 'function' ? engine.sandboxMode(rt.task) : 'off'
+  return `工具 ${name} 在 ${role.role} 会话不可用：角色策略或沙箱模式（${mode}）已禁用`
 }
 
 /**
@@ -119,7 +274,7 @@ export function assertPolicyCoverage(toolNames) {
     }
   }
   const ownerOnly = toolNames.filter(n => !assigned.has(n))
-  const expectedOwnerOnly = ['artex_run_task', 'artex_start_task', 'artex_task_status', 'artex_stop_task', 'artex_add_hint', 'artex_resume_task', 'artex_resolve_approval']
+  const expectedOwnerOnly = ['artex_run_task', 'artex_start_task', 'artex_task_status', 'artex_stop_task', 'artex_add_hint', 'artex_resume_task', 'artex_resolve_approval', 'artex_set_constraints', 'artex_export_report', 'artex_resolve_tool_approval', 'artex_delete_goal', 'artex_add_company_scope']
   if (ownerOnly.length !== expectedOwnerOnly.length || expectedOwnerOnly.some(n => !ownerOnly.includes(n))) {
     throw new Error(`owner-only 工具集合变化：${ownerOnly.join(', ')}`)
   }

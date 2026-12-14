@@ -9,6 +9,8 @@ import { plannerTools } from './tools/planner.js'
 import { workerTools } from './tools/worker.js'
 import { analysisTools } from './tools/analysis.js'
 import { verifyTools } from './tools/verify.js'
+import { sandboxTools } from './tools/sandbox.js'
+import { parityTools } from './tools/parity.js'
 
 export function createTools({ engine, config }) {
   return [
@@ -16,6 +18,8 @@ export function createTools({ engine, config }) {
     ...readTools({ engine, config }),
     ...plannerTools({ engine, config }),
     ...workerTools({ engine, config }),
+    ...sandboxTools({ engine, config }),
+    ...parityTools({ engine, config }),
     ...analysisTools({ engine, config }),
     ...verifyTools({ engine, config }),
   ]

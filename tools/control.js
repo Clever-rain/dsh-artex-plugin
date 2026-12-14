@@ -13,6 +13,10 @@ function policyFromArgs(args) {
     allowedPaths: args.allowed_paths,
     allowedTargets: args.allowed_targets,
     scopeEnforcement: args.scope_enforcement,
+    artifactGuard: args.artifact_guard,
+    intentGuard: args.intent_guard,
+    canaryTokens: args.canary_tokens,
+    sandboxMode: args.sandbox_mode,
     engagement: args.engagement,
     redactEvidence: args.redact_evidence,
     maxTokensPerIntent: args.max_tokens_per_intent,
@@ -125,12 +129,17 @@ mode：objective（默认，首个充分突破即收官，可并行 pursue）或
         const scopeLine = rt.task.policy.allowedTargets.length > 0
           ? `\nscope：${rt.task.policy.allowedTargets.join(', ')}（越界处置：${engine.scopeEnforcement(rt.task)}）`
           : ''
+        const guardLine = `\n产物执行检测：${rt.task.policy.artifactGuard || 'warn'}${rt.task.policy.canaryTokens?.length > 0 ? ` · 蜜标 ${rt.task.policy.canaryTokens.length} 个` : ''}${rt.task.policy.intentGuard === false ? ' · 意图审批门已关' : ''}`
+        const sandbox = rt.task.sandbox
+        const sandboxLine = sandbox && sandbox.mode !== 'off'
+          ? `\n执行沙箱：${sandbox.mode}（解析 ${sandbox.parse_backend} / 工作 ${sandbox.work_backend}；宿主执行工具已收掉）`
+          : '\n执行沙箱：off（worker 使用宿主工具）'
         const engagementLine = rt.task.engagement ? `\n交战绑定：${rt.task.engagement.id}` : ''
         const campaignLine = rt.task.campaign ? `\n战役：${rt.task.campaign}` : ''
         return `ARTEX 任务已在后台启动：${rt.task.id}（${rt.task.mode} 模式 / 视野 ${rt.task.viewMode || 'planner'}）
 目标：${rt.task.goal}
 验收目标：${rt.task.goals.map(g => `\n  - [goal#${g.id}] ${g.text}`).join('')}
-并发 worker：${rt.task.limits.maxWorkers} · 轮次上限：${rt.task.limits.maxRounds}${rt.task.limits.budgetMs ? ` · 预算：${Math.round(rt.task.limits.budgetMs / 1000)}s` : ''}${scopeLine}${engagementLine}${campaignLine}
+并发 worker：${rt.task.limits.maxWorkers} · 轮次上限：${rt.task.limits.maxRounds}${rt.task.limits.budgetMs ? ` · 预算：${Math.round(rt.task.limits.budgetMs / 1000)}s` : ''}${scopeLine}${guardLine}${sandboxLine}${engagementLine}${campaignLine}
 快照目录：${rt.task.outDir}
 
 下一步：artex_task_status(task_id="${rt.task.id}") 查看进度；artex_add_hint 注入提示；artex_stop_task 停止。`
@@ -281,8 +290,9 @@ ${history.length > 0 ? `\n## 磁盘上其它任务\n${history.map(id => `- ${id}
         type: 'object',
         properties: {
           task_id: describe('可选：任务 id；省略时用调用者所属任务'),
-          hints: strings('要注入的提示（优先用数组批量提交）'),
+          hints: { type: 'array', description: '要注入的提示（字符串，或 {text, traffic_refs} 对象以携带流量证据引用）', items: {} },
           text: describe('[单条] 提示内容'),
+          traffic_refs: { type: 'array', description: '可选：随提示携带的流量引用（id 或 {traffic_id, role, note}）', items: {} },
         },
         additionalProperties: false,
       },
@@ -290,13 +300,17 @@ ${history.length > 0 ? `\n## 磁盘上其它任务\n${history.map(id => `- ${id}
         const { agent, role, task } = await resolve(engine, exec, args.task_id)
         requireOwner(agent, task)
         liveRuntime(engine, task)
-        const texts = Array.isArray(args.hints) && args.hints.length > 0
+        const raw = Array.isArray(args.hints) && args.hints.length > 0
           ? args.hints
           : args.text ? [args.text] : []
-        if (texts.length === 0) throw new Error('hints 或 text 至少给一个')
-        const added = engine.addHint(task, texts.map(String))
+        if (raw.length === 0) throw new Error('hints 或 text 至少给一个')
+        const entries = raw.map((entry) => {
+          if (entry && typeof entry === 'object') return { text: String(entry.text ?? ''), traffic_refs: entry.traffic_refs ?? entry.trafficRefs }
+          return args.traffic_refs ? { text: String(entry), traffic_refs: args.traffic_refs } : String(entry)
+        })
+        const added = engine.addHint(task, entries)
         void role
-        return `已注入 ${added.length} 条提示：${added.map(h => `#${h.id}`).join(' ')}。规划者已被唤醒。`
+        return `已注入 ${added.length} 条提示：${added.map(h => `#${h.id}${h.trafficRefs?.length ? `（traffic ${h.trafficRefs.length} 条）` : ''}`).join(' ')}。规划者已被唤醒。`
       },
     }),
     artifact({

@@ -27,6 +27,8 @@ async function runObjective() {
     async startActivation(spec) {
       const childId = `child-${++seq}`
       const isPlanner = spec.label.includes('planner')
+      // 原版对齐：goals 子代理（ARTEX goals · 目标拆解）不参与 planner/worker 仿真，直接返回。
+      if (String(spec.label || '').startsWith('ARTEX goals')) return { childId, result: Promise.resolve({ output: [{ type: 'text', text: 'goals ok' }], stopReason: 'completed' }), dispose: async () => undefined }
       let release
       const result = new Promise((resolve) => { release = resolve })
       const role = () => engine.roles.get(childId)
@@ -123,6 +125,8 @@ async function runAudit() {
     async startActivation(spec) {
       const childId = `child-${++seq}`
       const isPlanner = spec.label.includes('planner')
+      // 原版对齐：goals 子代理（ARTEX goals · 目标拆解）不参与 planner/worker 仿真，直接返回。
+      if (String(spec.label || '').startsWith('ARTEX goals')) return { childId, result: Promise.resolve({ output: [{ type: 'text', text: 'goals ok' }], stopReason: 'completed' }), dispose: async () => undefined }
       const result = new Promise((resolve) => {
         setTimeout(() => {
           const r = engine.roles.get(childId)
@@ -190,6 +194,8 @@ async function runFinalProof() {
     async startActivation(spec) {
       const childId = `child-${++seq}`
       const isPlanner = spec.label.includes('planner')
+      // 原版对齐：goals 子代理（ARTEX goals · 目标拆解）不参与 planner/worker 仿真，直接返回。
+      if (String(spec.label || '').startsWith('ARTEX goals')) return { childId, result: Promise.resolve({ output: [{ type: 'text', text: 'goals ok' }], stopReason: 'completed' }), dispose: async () => undefined }
       const result = new Promise((resolve) => {
         setTimeout(() => {
           const r = engine.roles.get(childId)
@@ -252,6 +258,8 @@ async function runSettlingProof() {
     async startActivation(spec) {
       const childId = `child-${++seq}`
       const isPlanner = spec.label.includes('planner')
+      // 原版对齐：goals 子代理（ARTEX goals · 目标拆解）不参与 planner/worker 仿真，直接返回。
+      if (String(spec.label || '').startsWith('ARTEX goals')) return { childId, result: Promise.resolve({ output: [{ type: 'text', text: 'goals ok' }], stopReason: 'completed' }), dispose: async () => undefined }
       const result = new Promise((resolve) => {
         setTimeout(() => {
           const r = engine.roles.get(childId)
@@ -317,6 +325,8 @@ async function runAnalyst() {
       prompts.push({ label: spec.label, prompt })
       const isAnalyst = spec.label.includes('analyst')
       const isPlanner = spec.label.includes('planner')
+      // 原版对齐：goals 子代理（ARTEX goals · 目标拆解）不参与 planner/worker 仿真，直接返回。
+      if (String(spec.label || '').startsWith('ARTEX goals')) return { childId, result: Promise.resolve({ output: [{ type: 'text', text: 'goals ok' }], stopReason: 'completed' }), dispose: async () => undefined }
       const result = new Promise((resolve) => {
         setTimeout(() => {
           const r = engine.roles.get(childId)
@@ -399,6 +409,8 @@ async function runAnalystDisabled() {
       const childId = `child-${++seq}`
       prompts.push(spec.label)
       const isPlanner = spec.label.includes('planner')
+      // 原版对齐：goals 子代理（ARTEX goals · 目标拆解）不参与 planner/worker 仿真，直接返回。
+      if (String(spec.label || '').startsWith('ARTEX goals')) return { childId, result: Promise.resolve({ output: [{ type: 'text', text: 'goals ok' }], stopReason: 'completed' }), dispose: async () => undefined }
       const result = new Promise((resolve) => {
         setTimeout(() => {
           const r = engine.roles.get(childId)

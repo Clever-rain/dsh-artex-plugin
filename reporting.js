@@ -2,7 +2,7 @@
  * 任务快照 / 状态查询 / 最终报告。
  */
 
-import { digestOf, openIntents, runningIntents } from './graph.js'
+import { digestOf, openIntents, runningIntents, summarizeViolations } from './graph.js'
 import { formatReport } from './report.js'
 
 export function snapshot(engine, task, live) {
@@ -34,9 +34,23 @@ export function snapshot(engine, task, live) {
       limits: task.limits,
       campaign: task.campaign || undefined,
       engagement: task.engagement ? { id: task.engagement.id, window: task.engagement.window } : undefined,
-      scope: task.policy?.allowedTargets?.length > 0
-        ? { allowed_targets: task.policy.allowedTargets, enforcement: task.policy.scopeEnforcement || engine.config.scopeEnforcement || 'warn', violations: Array.isArray(task.violations) ? task.violations.length : 0 }
-        : undefined,
+      scope: (() => {
+        const guard = summarizeViolations(task.violations)
+        const hasScope = task.policy?.allowedTargets?.length > 0
+        const hasGuard = guard.total > 0
+        if (!hasScope && !hasGuard) return undefined
+        return {
+          ...(hasScope ? {
+            allowed_targets: task.policy.allowedTargets,
+            enforcement: task.policy.scopeEnforcement || engine.config.scopeEnforcement || 'warn',
+          } : {}),
+          artifact_guard: task.policy?.artifactGuard || engine.config.artifactGuard || 'warn',
+          // violations 是总数（向后兼容）；by_kind 区分 scope / artifact / canary。
+          violations: guard.total,
+          by_kind: guard.by_kind,
+        }
+      })(),
+      sandbox: (task.sandbox || task.sandboxUsage) ? { ...(task.sandbox || {}), usage: task.sandboxUsage } : undefined,
       pending_approvals: task.intents.filter(i => i.approval?.pending === true).map(i => ({ id: i.id, summary: i.summary, request: i.approval?.request })),
       risk_confirm: task.riskConfirm || undefined,
       brief: task.brief?.text || undefined,
@@ -161,3 +175,4 @@ export async function campaignStatus(engine, campaign) {
 export async function campaignList(engine) {
     return engine.index.campaigns()
   }
+

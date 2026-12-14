@@ -11,6 +11,8 @@ import { ArtexEngine } from './engine.js'
 import { createTools } from './tools.js'
 import { createViewApi } from './view-api.js'
 import { artexGateReason, createSessionFlags } from './flags.js'
+import { guardDenialForExecution } from './policy.js'
+import { interceptGate } from './intercept-gate.js'
 import { createArtexCommand } from './command.js'
 import { createArtexHttpDispatch } from './http-api.js'
 
@@ -59,6 +61,13 @@ export function apply(ctx, config = {}) {
     execution?.name,
     execution?.agent?.id !== undefined ? flags.isEnabled(String(execution.agent.id)) : true,
   )))
+
+  // 运行时工具边界：DSH 0.3 起 subagent 启动不再接受 toolFilter，角色收掉的
+  // artex 工具与任务沙箱收掉的宿主工具必须在这里（pre-execute 之后、分发之前）拒绝。
+  ctx.effect(() => ctx.tools.guard(execution => guardDenialForExecution(engine, execution)))
+
+  // PreToolUse 拦截规则门（原版 guard/intercept）：命中规则时在执行前拒绝/挂审批（config.interceptRules）。
+  ctx.effect(() => ctx.tools.guard(execution => interceptGate(engine, execution)))
 
   // 人类命令 /artex on|off|status：命令行进会话日志（command/run 含参数），即切换的可见标记。
   // 可选服务必须用 ctx.inject 等它就位——apply 时 ctx.get 可能拿不到（服务未起），

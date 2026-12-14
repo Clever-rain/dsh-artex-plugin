@@ -163,8 +163,24 @@ export function formatStatusSummary(snapshot, options = {}) {
   if (snap.brief_round) runLine.push(`brief@r${snap.brief_round}`)
   else if (snap.brief) runLine.push('brief')
   if (snap.analysis_round) runLine.push(`analysis@r${snap.analysis_round}`)
+  const byKind = snap.scope?.by_kind || {}
   const violations = Number(snap.scope?.violations) || 0
-  if (violations > 0) runLine.push(`⚠越界 ${violations}`)
+  const scopeN = Number(byKind.scope) || 0
+  const artifactN = Number(byKind.artifact) || 0
+  const canaryN = Number(byKind.canary) || 0
+  if (violations > 0) {
+    const parts = []
+    if (scopeN > 0) parts.push(`越界 ${scopeN}`)
+    if (artifactN > 0) parts.push(`产物 ${artifactN}`)
+    if (canaryN > 0) parts.push(`蜜标 ${canaryN}`)
+    runLine.push(`⚠${parts.length > 0 ? parts.join('/') : `防线 ${violations}`}`)
+  }
+  const sbx = snap.sandbox
+  if (sbx?.usage || sbx?.mode) {
+    const usage = sbx?.usage
+    const quota = usage?.quota > 0 ? `/${usage.quota}` : ''
+    runLine.push(`沙箱 ${sbx.mode || '-'}${usage ? ` 出网 ${usage.allowed}${quota}` : ''}${usage?.quota_exceeded ? ` ⚠配额 ${usage.quota_exceeded}` : ''}`)
+  }
   lines.push(runLine.join(' · '))
 
   // 审批门必须可见：无论 sections 是否包含，都列前 3 条。
@@ -230,8 +246,14 @@ export function formatStatusSummary(snapshot, options = {}) {
 
   if (sections.has('scope')) {
     const scope = snap.scope
-    if (scope && Array.isArray(scope.allowed_targets) && scope.allowed_targets.length > 0) {
-      lines.push(`scope：${clip(scope.allowed_targets.join(', '), 200)}（处置 ${scope.enforcement || 'warn'}，越界 ${scope.violations ?? 0}）`)
+    if (scope && ((Array.isArray(scope.allowed_targets) && scope.allowed_targets.length > 0) || Number(scope.violations) > 0)) {
+      const targets = Array.isArray(scope.allowed_targets) && scope.allowed_targets.length > 0
+        ? `：${clip(scope.allowed_targets.join(', '), 200)}（处置 ${scope.enforcement || 'warn'}）`
+        : ''
+      const kinds = scope.by_kind
+        ? `，越界 ${scope.by_kind.scope ?? 0} / 产物 ${scope.by_kind.artifact ?? 0} / 蜜标 ${scope.by_kind.canary ?? 0}`
+        : `，防线事件 ${scope.violations ?? 0}`
+      lines.push(`scope${targets}${kinds}（产物检测 ${scope.artifact_guard || 'warn'}）`)
     }
   }
 

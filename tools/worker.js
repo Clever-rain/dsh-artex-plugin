@@ -38,6 +38,7 @@ task 所有者与 worker 可调用。`,
           confidence: { type: 'string', enum: ['observed', 'inferred'], description: 'observed=直接看到；inferred=据现象推断（默认 observed）' },
           outcome: { type: 'string', enum: ['found', 'none', 'inconclusive', 'blueprint'], description: 'found=命中；none=测过未命中（算覆盖）；inconclusive=无法判定；blueprint=备选路径蓝图' },
           resource_ids: { type: 'array', items: { type: 'integer' }, description: '这条结论锚定的资源 id' },
+          asset_ids: { type: 'array', items: { type: 'integer' }, description: '这条结论锚定的资产 id（原版 anchors）' },
           facts: {
             type: 'array',
             description: '（极少数例外）只在确有彼此完全独立、无法归并的结论时才用数组分条',
@@ -49,6 +50,7 @@ task 所有者与 worker 可调用。`,
                 evidence: describe('证据'),
                 confidence: { type: 'string', enum: ['observed', 'inferred'] },
                 outcome: { type: 'string', enum: ['found', 'none', 'inconclusive', 'blueprint'] },
+                asset_ids: { type: 'array', items: { type: 'integer' }, description: '锚定资产 id' },
               },
               required: ['summary'],
               additionalProperties: false,
@@ -68,6 +70,7 @@ task 所有者与 worker 可调用。`,
             ...f,
             intentId,
             resourceIds: f.resource_ids ?? args.resource_ids,
+            assetIds: f.asset_ids ?? f.assetIds ?? args.asset_ids,
           }))
           : [{
             summary: args.summary,
@@ -77,6 +80,7 @@ task 所有者与 worker 可调用。`,
             outcome: args.outcome,
             intentId,
             resourceIds: args.resource_ids,
+            assetIds: args.asset_ids,
           }]
         for (const entry of entries) {
           if (!String(entry.summary || '').trim()) throw new Error('每条 fact 的 summary 都不能为空')
@@ -122,13 +126,16 @@ task 所有者与 worker 可调用。`,
             additionalProperties: false,
           },
           resource_ids: { type: 'array', items: { type: 'integer' }, description: '关联资源 id' },
+          asset_ids: { type: 'array', items: { type: 'integer' }, description: '关联资产 id' },
+          traffic_refs: { type: 'array', description: '绑定的流量记录：id 或 {traffic_id, role: baseline|proof|verification|supporting, note}（来自 artex_traffic_search）', items: {} },
         },
         required: ['title'],
         additionalProperties: false,
       },
       async execute(args, exec) {
         const { agent, role, task } = await resolve(engine, exec, args.task_id)
-        requireRole(agent, role, task, ['worker'])
+        // 原版 PlannerTools 也含 add_finding（planner 已确证的漏洞可直接登记）。
+        requireRole(agent, role, task, ['worker', 'planner'])
         liveRuntime(engine, task)
         if (!String(args.title || '').trim()) throw new Error('title 不能为空')
         const finding = await engine.recordFinding(task, {
@@ -138,6 +145,8 @@ task 所有者与 worker 可调用。`,
           evidence: args.evidence,
           evidence_refs: args.evidence_refs,
           resourceIds: args.resource_ids,
+          assetIds: args.asset_ids,
+          trafficRefs: args.traffic_refs,
           intentId: resolveIntentId(role, args),
         })
         const refs = finding.evidenceRefs

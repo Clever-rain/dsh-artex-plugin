@@ -3,7 +3,7 @@
  */
 
 import { allGoalsMet, claimIntent, finishIntent, digestOf, deltaOf, plannerView, workerView, degradedView, coverageOf, intentDepsSatisfied, intentAwaitingApproval } from './graph.js'
-import { plannerPrompt, workerPrompt, settlePrompt, siblingStopPrompt, stallNudgePrompt } from './prompts.js'
+import { plannerPrompt, workerPrompt, goalsPrompt, settlePrompt, siblingStopPrompt, stallNudgePrompt } from './prompts.js'
 import { oneLine, sleep, classifyError, retryBackoffMs, isRetryWorthless, normalizeStopReason } from './util.js'
 
 /** 子会话墙钟与任务剩余预算取 min：预算尾巴上新起的子会话不能超 budget 一整段。 */
@@ -15,11 +15,57 @@ function clampToBudget(engine, rt, timeoutMs) {
   return Math.max(1000, Math.min(ms, remaining))
 }
 
+/**
+ * 是否只剩"等待人工审批"的 open 意图：无在跑 worker、没有可派发意图、
+ * 但有挂起审批的 open 意图。此时心跳唤醒 planner 只会空燃预算（P0 对齐 ARTEX 前会直到 timeout）。
+ */
+function waitingApprovalOnly(task, rt) {
+  if (rt.running.size > 0) return false
+  const open = task.intents.filter(i => i.state === 'open')
+  if (open.length === 0) return false
+  const dispatchable = open.some(i => intentDepsSatisfied(task, i) && !intentAwaitingApproval(i))
+  return !dispatchable && open.some(i => intentAwaitingApproval(i))
+}
+
+/**
+ * goals 子代理（原版 goals agent）：caller 未显式给 goals 时，先用一个子会话把 goal 拆成
+ * 可核验目标并登记范围；它调的 artex_set_goals 追加到 task.goals，结束后替换掉兜底单目标。
+ */
+export async function goalsRound(engine, rt) {
+    const t = rt.task
+    if (rt.goalsDone) return
+    rt.goalsDone = true
+    const baseIds = new Set((t.goals || []).map(g => g.id))
+    const timeout = Math.max(5000, Math.min(Number(t.limits.plannerTimeoutMs) || 120000, 180000))
+    try {
+      await engine.runChild(rt, {
+        role: 'goals',
+        key: 'goals-1',
+        label: 'ARTEX goals · 目标拆解',
+        prompt: goalsPrompt(t),
+        timeoutMs: timeout,
+        cwd: engine.config.isolateWorkdir ? t.outDir : undefined,
+      })
+    } catch (error) {
+      engine.addActivity(rt, { intentId: null, worker: 'goals', kind: 'error', summary: 'goals 子代理失败，保留原始目标', detail: String(error?.message || error) })
+    }
+    const added = (t.goals || []).filter(g => !baseIds.has(g.id))
+    if (added.length > 0) t.goals = added
+    engine.addActivity(rt, { intentId: null, worker: 'goals', kind: 'system', summary: `目标已确定（${t.goals.length} 条）` })
+    engine.pushEvent(rt, { kind: 'goal', summary: `目标已确定：${t.goals.map(g => `#${g.id} ${oneLine(g.text, 60)}`).join('；')}` })
+    void engine.persist(rt)
+  }
+
 export async function runLoop(engine, rt) {
     const t = rt.task
     t.status = 'running'
     engine.persist(rt)
     try {
+      // 对齐原版：总是先跑 goals 子代理拆解（除非显式 goalsAgent:false）。
+      if (engine.config?.goalsAgent !== false && !rt.goalsDone) {
+        await goalsRound(engine, rt)
+        if (rt.abort.signal.aborted || rt.finished) return
+      }
       while (!rt.abort.signal.aborted && !rt.finished) {
         if (rt.settling) {
           await engine.drain(rt, t.limits.settleGraceMs)
@@ -46,7 +92,7 @@ export async function runLoop(engine, rt) {
         engine.dispatchWorkers(rt)
         const active = rt.running.size > 0 || t.intents.some(i => i.state === 'open')
         if (!active) {
-          if (t.round >= t.limits.maxRounds) {
+          if (t.limits.maxRounds > 0 && t.round >= t.limits.maxRounds) {
             const unmet = t.goals.some(g => g.status !== 'met')
             if (!rt.finalProofDone && unmet) {
               // 收官证明轮：轮次用尽但已有新证据时，给规划者最后一次判目标的机会。
@@ -61,7 +107,7 @@ export async function runLoop(engine, rt) {
             engine.finish(rt, 'max_rounds', `达到规划轮次上限 ${t.limits.maxRounds}`)
             break
           }
-          await engine.plannerRound(rt, rt.events.splice(0))
+          await engine.plannerRound(rt, rt.events.splice(0), rt.stalls > 0 ? { stalled: true } : {})
           if (rt.abort.signal.aborted || rt.finished) break
           if (allGoalsMet(t)) {
             await engine.completeGracefully(rt, '全部目标已证明')
@@ -73,12 +119,20 @@ export async function runLoop(engine, rt) {
           }
           engine.dispatchWorkers(rt)
           if (rt.running.size === 0 && !t.intents.some(i => i.state === 'open')) {
+            // 对齐原版 ARTEX：产出 0 意图不是终态（原版 plannerLoop 只记录一行"规划完成"继续等心跳）。
+            // 记一次空转，等下一个事件或心跳再唤醒；下轮提示词带"探索已停摆"强指令 + 硬底线硬要求补方向。
             rt.stalls += 1
-            if (rt.stalls >= t.limits.maxStalls) {
-              engine.finish(rt, 'stalled', `连续 ${rt.stalls} 轮规划没有产出可执行的新方向`)
-              break
-            }
+            engine.addActivity(rt, {
+              intentId: null,
+              worker: 'planner',
+              kind: 'system',
+              summary: `规划第 ${t.round} 轮未产出可执行方向（连续空转 ${rt.stalls} 次）；按 ARTEX 停摆语义等待下一拍，不终止任务`,
+            })
             await engine.sleepOrAbort(rt, Math.max(500, t.limits.debounceMs))
+            if (rt.abort.signal.aborted || rt.finished) break
+            await engine.waitEvent(rt, t.limits.heartbeatMs)
+          } else {
+            rt.stalls = 0
           }
           continue
         }
@@ -87,9 +141,12 @@ export async function runLoop(engine, rt) {
         if (ev !== 'heartbeat') await engine.sleepOrAbort(rt, t.limits.debounceMs)
         else engine.checkStalledWorkers(rt) // 心跳除了规划，也复查在跑 work 的静默量
         if (rt.abort.signal.aborted || rt.finished) break
+        // 等人工审批只剩 open 意图、无在跑 worker：心跳不要空烧 planner 轮次；
+        // 等审批裁决（artex_resolve_approval）推事件再唤醒。
+        if (ev === 'heartbeat' && waitingApprovalOnly(t, rt)) continue
         const triggers = rt.events.splice(0)
-        if (t.round >= t.limits.maxRounds) continue
-        await engine.plannerRound(rt, triggers)
+        if (t.limits.maxRounds > 0 && t.round >= t.limits.maxRounds) continue
+        await engine.plannerRound(rt, triggers, rt.stalls > 0 && !active ? { stalled: true } : {})
         if (allGoalsMet(t)) {
           await engine.completeGracefully(rt, '全部目标已证明')
           break
@@ -219,7 +276,7 @@ export async function drain(engine, rt, graceMs) {
 
 export async function plannerRound(engine, rt, triggers, options = {}) {
     const t = rt.task
-    if (!options.force && t.round >= t.limits.maxRounds) return
+    if (!options.force && t.limits.maxRounds > 0 && t.round >= t.limits.maxRounds) return
     t.round += 1
     const round = t.round
     const since = t.lastPlannerRoundAt
@@ -264,7 +321,7 @@ export async function plannerRound(engine, rt, triggers, options = {}) {
         return
       }
     }
-    const prompt = plannerPrompt({ task: t, view, triggers, round })
+    const prompt = plannerPrompt({ task: t, view, triggers, round, stalled: options.stalled === true })
     engine.addActivity(rt, {
       intentId: null,
       worker: 'planner',
@@ -436,6 +493,10 @@ export function finishWorker(engine, rt, intent, outcome) {
       // 审批挂起：worker 主动结束本轮等待 owner 裁决；意图回 open 但不可领取（selectNextIntent 门禁）。
       state = 'open'
       reason = 'awaiting_approval'
+    } else if (rt.killed?.has(intent.id)) {
+      // planner/owner 的 kill_work：意图按 stopped 收尾，现场保留。
+      state = 'stopped'
+      reason = 'killed_by_planner'
     } else if (rt.siblingStops?.has(intent.id)) {
       state = 'stopped'
       reason = t.mode === 'audit' ? 'goal_met' : 'sibling_breakthrough'

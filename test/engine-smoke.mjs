@@ -18,6 +18,8 @@ const subagents = {
   async startActivation(spec) {
     const childId = `child-${++seq}`
     const isPlanner = spec.label.includes('planner')
+    // 原版对齐：goals 子代理（ARTEX goals · 目标拆解）不参与 planner/worker 仿真，直接返回。
+    if (String(spec.label || '').startsWith('ARTEX goals')) return { childId, result: Promise.resolve({ output: [{ type: 'text', text: 'goals ok' }], stopReason: 'completed' }), dispose: async () => undefined }
     prompts.push({ childId, label: spec.label, prompt: spec.request.prompt[0].text, deny: spec.request.toolFilter?.deny?.length ?? 0 })
     const result = new Promise((resolve) => {
       setTimeout(() => {

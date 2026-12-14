@@ -30,7 +30,8 @@ export async function runChild(engine, rt, spec) {
     let activation
     try {
       if (spec.cwd) await mkdir(spec.cwd, { recursive: true }).catch(() => undefined)
-      // 角色 deny ∪ 任务级策略（read_only/allowed_tools）deny：spawn 落地真实边界。
+      // 角色 deny ∪ 任务级策略（read_only/allowed_tools）deny：DSH ≤0.2 由 spawn 的 toolFilter 落地；
+      // DSH 0.3 的 subagent 启动不再接受 toolFilter，改由 index.js 的 tools.guard 在调用入口拒绝。
       const deny = spec.deny ?? engine.denyForTask(rt.task, spec.role)
       const request = {
         prompt: [{ type: 'text', text: spec.prompt }],
@@ -154,3 +155,4 @@ export async function nudge(engine, rt, childId, text) {
   }
 
   /* ----------------------------------------------------------- event queue */
+
