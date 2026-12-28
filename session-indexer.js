@@ -8,7 +8,7 @@
  */
 
 import { oneLine, textOf } from './util.js'
-import { scopeCheck, scanArtifactExecution, scanCanary, scanInterceptRules } from './guard.js'
+import { scopeCheck, scanArtifactExecution, scanCanary, scanInterceptRules, scanUntrustedContent, CONTENT_GUARD_MAX_CHARS } from './guard.js'
 
 /**
  * 不参与产物执行扫描的工具：它们是**内容搬运**，不是执行。
@@ -131,6 +131,23 @@ export function handleSessionEvent(engine, session, event) {
               enforcement: 'stop',
             })
             return
+          }
+        }
+        // 入站内容护栏：目标侧工具输出里检出写给 agent 的指令特征 → 记录 / 提醒 / 按档位停任务。
+        const injectionMode = typeof engine.injectionEnforcement === 'function'
+          ? engine.injectionEnforcement(rt.task)
+          : (rt.task.policy?.injectionGuard ?? 'warn')
+        if (injectionMode !== 'off' && detail) {
+          const found = scanUntrustedContent(detail.slice(0, CONTENT_GUARD_MAX_CHARS))
+          if (found.findings.length > 0) {
+            engine.flagGuardViolation(rt, role, {
+              kind: 'injection',
+              tool: pending.name,
+              hits: found.findings.map(f => `${f.id} ${f.label}`),
+              detail: `工具输出命中注入特征：${found.findings.map(f => `${f.id}(${f.severity})`).join(', ')}；原始 sha256 ${found.original_sha256.slice(0, 16)}…`,
+              enforcement: injectionMode,
+            })
+            if (rt.finished) return
           }
         }
         engine.addActivity(rt, {

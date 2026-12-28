@@ -11,7 +11,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { closeSync, copyFileSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, statSync, unlinkSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -370,12 +370,30 @@ class AppContainerBackend {
 
   /** 把产物复制进被 ACL 授权的目录：AppContainer 读不到授权范围之外的路径。 */
   stageArtifact(artifact) {
-    const stat = statSync(artifact)
-    if (!stat.isFile()) throw new Error(`artex_parse 只接受单个文件：${artifact}`)
+    // 打开源文件拿 fd 并记下身份；复制前后各核对一次路径仍指向同一个文件，
+    // 缩小"检查后把产物换成指向外部的符号链接/junction"的 TOCTOU 窗口。
+    let before
+    const fd = openSync(artifact, 'r')
+    try {
+      before = fstatSync(fd, { bigint: true })
+    } finally {
+      closeSync(fd)
+    }
+    if (!before.isFile()) throw new Error(`artex_parse 只接受单个文件：${artifact}`)
     const inbox = join(this.workRoot, `inbox-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`)
     mkdirSync(inbox, { recursive: true })
     const target = join(inbox, basename(artifact))
-    copyFileSync(artifact, target)
+    try {
+      copyFileSync(artifact, target)
+      const current = statSync(artifact, { bigint: true })
+      const copied = statSync(target, { bigint: true })
+      if (current.dev !== before.dev || current.ino !== before.ino || current.size !== before.size || copied.size !== before.size) {
+        throw new Error(`artex_parse 产物在校验期间发生变化，已拒绝：${artifact}`)
+      }
+    } catch (error) {
+      try { unlinkSync(target) } catch { /* 可能尚未写出 */ }
+      throw error
+    }
     return target
   }
 
@@ -629,7 +647,6 @@ export class SandboxManager {
     this.taskLocks.clear()
   }
 }
-
 
 
 

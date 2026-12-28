@@ -284,7 +284,7 @@ export const RUN_PARAMETERS = {
   max_stalls: integer('连续多少轮规划没有产出可执行方向就停止（默认 2）。'),
   budget_ms: integer('任务级墙钟预算（毫秒，默认 0 = 不限）。耗尽后先让 worker 收尾再停。'),
   max_tokens: integer('任务级 token 预算（input+output 合计，默认 0 = 不限）。超限先走收尾证明轮，再按 stopped 收口并保留现场。'),
-  allowed_tools: strings('可选：子会话允许使用的基础工具白名单（非 artex_*；精确名）。给了它，其它已知写/执行类宿主工具会被 toolFilter 收掉。pentest 场景推荐显式给出允许命令行工具。'),
+  allowed_tools: strings('可选：子会话允许使用的基础工具白名单（非 artex_*；精确名）。给了它，其它已知写/执行类宿主工具的调用会被 tools.guard 拒绝。pentest 场景推荐显式给出允许命令行工具。'),
   allowed_targets: strings('可选：目标白名单（scope）：精确主机、*.后缀域名、IPv4、CIDR。给了它，引擎会在 worker 每次宿主工具调用上做确定性越界检测（提取 URL 主机/IP/域名比对），worker 提示词也会收到 scope 纪律。'),
   scope_enforcement: { type: 'string', enum: ['warn', 'stop', 'off'], description: 'scope 越界处置：warn=记录+提醒 worker+唤醒 planner（默认）；stop=立即停止任务；off=只保留提示词约束。' },
   artifact_guard: { type: 'string', enum: ['off', 'warn', 'stop'], description: '产物执行检测（"解析即执行"类攻击：pickle.load / 目标 .pyc / pip 私有索引 / 编译扩展）：warn=记录+当场提醒（默认）；stop=命中即停任务；off=关闭。检测在工具调用事件上做，不是执行前拦截。' },
@@ -308,4 +308,3 @@ export const RUN_PARAMETERS = {
 }
 
 /* ------------------------------------------------------------- factories */
-

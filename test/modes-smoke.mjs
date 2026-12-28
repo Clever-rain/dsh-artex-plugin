@@ -321,7 +321,7 @@ async function runAnalyst() {
     getProvider: () => ({ capabilities: { agentOptions: true } }),
     async startActivation(spec) {
       const childId = `child-${++seq}`
-      const prompt = spec.request.prompt[0].text
+      const prompt = spec.prompt[0].text
       prompts.push({ label: spec.label, prompt })
       const isAnalyst = spec.label.includes('analyst')
       const isPlanner = spec.label.includes('planner')

@@ -2,7 +2,7 @@
  * 独立验证者（verifier）：按 finding 触发，只验证单条 finding，不参与规划。
  *
  * 为什么独立而不让 analyst 做：analyst 是战略复审（brief/方向），验证是逐条证据复现，
- * 合并会角色膨胀。所以 verifier 的 toolFilter 白名单只有"读 + retest + record_fact"，
+ * 合并会角色膨胀。所以 verifier 的工具白名单只有"读 + retest + record_fact"，
  * 也没有任何决策入口（不能 prove、不能派意图）；复核结论经 artex_retest_finding 落库。
  *
  * 串行：每任务一条 promise 链（发现率高时也不并发，避免 token 浪费）。

@@ -3,7 +3,7 @@
  * 纯数据函数，不依赖文件系统（guard.js 同样是纯函数层，可互引）。
  */
 
-import { redactText, lintIntentRisk } from './guard.js'
+import { redactText, lintIntentRisk, stripUntrustedMarkers } from './guard.js'
 
 const now = () => Date.now()
 
@@ -11,7 +11,7 @@ function emptyStats() {
   return { intents: 0, facts: 0, findings: 0, hints: 0, resources: 0, activities: 0 }
 }
 
-/** 任务级工具/沙箱策略：任务参数的规范化形状（真实门禁在 spawn 的 toolFilter/cwd/引擎 scope 校验，提示词进 prompt）。 */
+/** 任务级工具/沙箱策略：任务参数的规范化形状（真实门禁在 tools.guard / 沙箱 / 引擎 scope 校验，提示词进 prompt）。 */
 export function normalizePolicy(policy = {}) {
   const clean = value => (Array.isArray(value) ? [...new Set(value.map(v => String(v).trim()).filter(Boolean))] : [])
   const enforcement = ['warn', 'stop', 'off'].includes(policy.scopeEnforcement ?? policy.scope_enforcement)
@@ -19,6 +19,9 @@ export function normalizePolicy(policy = {}) {
     : undefined
   const artifactGuard = ['off', 'warn', 'stop'].includes(policy.artifactGuard ?? policy.artifact_guard)
     ? (policy.artifactGuard ?? policy.artifact_guard)
+    : undefined
+  const injectionGuard = ['off', 'warn', 'stop'].includes(policy.injectionGuard ?? policy.injection_guard)
+    ? (policy.injectionGuard ?? policy.injection_guard)
     : undefined
   const intentGuard = policy.intentGuard ?? policy.intent_guard
   const sandboxMode = ['off', 'parse', 'work', 'strict'].includes(policy.sandboxMode ?? policy.sandbox_mode)
@@ -35,6 +38,8 @@ export function normalizePolicy(policy = {}) {
     scopeEnforcement: enforcement,
     // 产物执行检测档位（ArtexPot 类攻击）：undefined=继承插件配置。
     artifactGuard,
+    // 入站内容护栏档位（目标注入扫描 / 围栏）：undefined=继承插件配置。
+    injectionGuard,
     // 意图级审批门：false=关闭引擎自动挂审批（不推荐）。
     intentGuard: typeof intentGuard === 'boolean' ? intentGuard : undefined,
     // 执行沙箱模式：undefined=继承插件配置。
@@ -421,7 +426,7 @@ export function lastToolApproval(task, tool, textHash) {
  */
 export function addViolation(task, input) {
   task.violations = Array.isArray(task.violations) ? task.violations : []
-  const kind = ['scope', 'artifact', 'canary', 'intercept'].includes(input.kind) ? input.kind : 'scope'
+  const kind = ['scope', 'artifact', 'canary', 'intercept', 'injection'].includes(input.kind) ? input.kind : 'scope'
   const entry = {
     kind,
     tool: String(input.tool || ''),
@@ -445,12 +450,15 @@ export function summarizeViolations(list) {
   const items = Array.isArray(list) ? list : []
   const byKind = { scope: 0, artifact: 0, canary: 0 }
   let intercept = 0
+  let injection = 0
   for (const item of items) {
-    const kind = ['artifact', 'canary', 'intercept'].includes(item?.kind) ? item.kind : 'scope'
+    const kind = ['artifact', 'canary', 'intercept', 'injection'].includes(item?.kind) ? item.kind : 'scope'
     if (kind === 'intercept') intercept += 1
+    else if (kind === 'injection') injection += 1
     else byKind[kind] += 1
   }
   if (intercept > 0) byKind.intercept = intercept
+  if (injection > 0) byKind.injection = injection
   return { total: items.length, by_kind: byKind, last: items.length > 0 ? items[items.length - 1].at : undefined }
 }
 
@@ -497,14 +505,16 @@ function trimCollection(task, key, max) {
   task[key] = keep
 }
 
-/** 证据脱敏：任务策略未显式关闭时，敏感值（口令/token/私钥）写图前打码。 */
+/** 证据脱敏：任务策略未显式关闭时，敏感值（口令/token/私钥）写图前打码。围栏标记一律先剥离。 */
 function maybeRedact(task, value) {
-  if (task.policy?.redactEvidence === false) return value
-  return redactText(value)
+  if (typeof value !== 'string') return value
+  const stripped = stripUntrustedMarkers(value)
+  if (task.policy?.redactEvidence === false) return stripped
+  return redactText(stripped)
 }
 
 export function recordFact(task, input) {
-  const summary = String(input?.summary ?? '').trim()
+  const summary = String(maybeRedact(task, String(input?.summary ?? '').trim())).trim()
   if (!summary) throw new Error('fact.summary 不能为空')
   const fact = {
     id: nextNodeId(task),
@@ -824,7 +834,7 @@ export function addHint(task, text, trafficRefs) {
   const refs = normalizeTrafficRefs(trafficRefs)
   const hint = {
     id: nextNodeId(task),
-    text: truncate(String(text).trim(), 2000),
+    text: truncate(String(maybeRedact(task, String(text).trim())), 2000),
     ...(refs.length > 0 ? { trafficRefs: refs } : {}),
     createdAt: now(),
     consumed: false,
@@ -857,7 +867,7 @@ function extractCitations(text) {
 
 /** 规划者维护的全局认知：整体替换、按轮次版本化（与 todos 同为"综合"而非"追加"）。 */
 export function setBrief(task, text, citations = []) {
-  const clean = String(text || '').trim()
+  const clean = String(stripUntrustedMarkers(String(text || '').trim())).trim()
   if (!clean) return undefined
   const body = truncate(clean, 2000)
   task.brief = {
@@ -873,7 +883,7 @@ export function setBrief(task, text, citations = []) {
 
 /** analyst 的独立分析：只读输入、单独存放，planner 决定是否采纳（不直接改 brief）。 */
 export function setAnalysis(task, text, citations = []) {
-  const clean = String(text || '').trim()
+  const clean = String(stripUntrustedMarkers(String(text || '').trim())).trim()
   if (!clean) return undefined
   const analysisBody = truncate(clean, 2000)
   task.analysis = {

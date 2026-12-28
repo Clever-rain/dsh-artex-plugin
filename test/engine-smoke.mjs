@@ -18,9 +18,15 @@ const subagents = {
   async startActivation(spec) {
     const childId = `child-${++seq}`
     const isPlanner = spec.label.includes('planner')
+    // DSH 0.3.0-rc.5+：SubagentActivationSpec 与 SubagentStartRequest 同为平铺字段，不再有嵌套 request / toolFilter。
+    assert.ok(Array.isArray(spec.prompt) && spec.prompt[0]?.type === 'text' && spec.prompt[0]?.text, 'prompt 必须是顶层 ContentBlock[]')
+    assert.ok(spec.parent && spec.parent.id, 'parent 必须在顶层')
+    assert.equal(spec.delivery, 'caller')
+    assert.equal(spec.toolFilter, undefined, 'toolFilter 已从 0.3.0-rc.5 起移除，不得再传')
+    assert.equal('request' in spec, false, '不得再包一层 request')
     // 原版对齐：goals 子代理（ARTEX goals · 目标拆解）不参与 planner/worker 仿真，直接返回。
     if (String(spec.label || '').startsWith('ARTEX goals')) return { childId, result: Promise.resolve({ output: [{ type: 'text', text: 'goals ok' }], stopReason: 'completed' }), dispose: async () => undefined }
-    prompts.push({ childId, label: spec.label, prompt: spec.request.prompt[0].text, deny: spec.request.toolFilter?.deny?.length ?? 0 })
+    prompts.push({ childId, label: spec.label, prompt: spec.prompt[0].text, parentId: spec.parent.id, delivery: spec.delivery })
     const result = new Promise((resolve) => {
       setTimeout(() => {
         const role = engine.roles.get(childId)
@@ -132,11 +138,12 @@ try {
   assert.ok(steps.some(s => s.tool === 'bash'), 'worker tool step not indexed')
   assert.ok(searchTraces(task, 'hello-trace').length > 0, 'trace search missed content')
 
-  // 子会话拿到的工具过滤：planner 不应有执行写回工具，worker 不应有派意图工具
+  // 子会话启动参数：prompt/parent 平铺；工具边界改由 tools.guard 执行，不再经启动请求下发 toolFilter。
   const plannerCall = prompts.find(p => p.label.includes('planner'))
   const workerCall = prompts.find(p => p.label.includes('worker'))
-  assert.ok(plannerCall.deny >= 5)
-  assert.ok(workerCall.deny >= 5)
+  assert.ok(plannerCall.parentId && plannerCall.parentId === workerCall.parentId, 'planner/worker 都挂在同一 live parent 上')
+  assert.equal(plannerCall.delivery, 'caller')
+  assert.equal(workerCall.delivery, 'caller')
   assert.match(plannerCall.prompt, /ARTEX 规划者/)
   assert.match(workerCall.prompt, /ARTEX 执行者/)
   assert.equal(warnings.length, 0, `unexpected warnings: ${warnings.join(' | ')}`)

@@ -64,7 +64,7 @@
 |---|---|---|
 | 并发单元 | planner/worker goroutine | `ctx.subagents` 子会话（`provider: spawn` 全新上下文，或 `fork` 继承） |
 | 存储 | Postgres 双图 | `.artex/` 下的 JSON 快照 + JSONL 分片，可 git diff、可直接读，无外部依赖 |
-| 角色工具绑定 | 数据库里按角色绑工具 | 子会话作用域内的 `toolFilter` 收掉越界工具（DSH ≤0.2），DSH 0.3 起改由 `tools.guard` 在调用入口拒绝；execute 里再按会话身份校验一次 |
+| 角色工具绑定 | 数据库里按角色绑工具 | DSH ≤0.2 用子会话作用域内的 `toolFilter` 收掉越界工具；DSH 0.3.0-rc.5 起（含 0.4.0-rc.1）改由 `tools.guard` 在调用入口拒绝；execute 里再按会话身份校验一次 |
 | 建任务 | 先起 goals 子代理把目标拆成可核验结果 | 同样先起 goals 子代理（`goalsAgent`）；调用方已给的 `goals` 作为参考输入，子代理可保留/细化/补全 |
 | 资源图 | 全局资产图，程序算 `root_domain→subdomain→service→endpoint` 层级 | 全局资产库 `<cwd>/.artex/assets.json`（`AssetStore`：company+type+key 去重、记录关联任务）+ `deriveHierarchy` 推导 `parent_id` 层级；DNS/HTTP enrich 与 ScopeSentry 同步未移植 |
 
@@ -74,9 +74,9 @@
 
 ### 原版对齐
 
-- **资产图、范围与公司**：跨任务资产库 `<cwd>/.artex/assets.json`（按 company+type+key 去重、记录关联任务）+ 任务级 `task.taskScope`（scope 语法同 `allowed_targets`，可含关键字）+ anchors（intent/fact/finding 的 `asset_ids`）。`artex_add_assets(company?)` 同步全局图并使本地资产带 `globalId`；`artex_list_assets(company?, hierarchy?)` 返回全局资产与 `parent_id` 层级；`artex_list_untested_assets` / `coverage_report` 给出范围内已测/未测资产；`artex_list_companies` / `artex_add_company_scope` 维护公司维度范围。
+- **资产图、范围与公司**：跨任务资产库 `<cwd>/.artex/assets.json`（按 company+type+key 去重、记录关联任务）+ 任务级 `task.taskScope`（scope 语法同 `allowed_targets`，可含关键字）+ anchors（intent/fact/finding 的 `asset_ids`）。`artex_add_assets(company?)` 同步全局图并使本地资产带 `globalId`；`artex_list_assets(company?, hierarchy?)` 返回全局资产与 `parent_id` 层级；`artex_list_untested_assets` / `coverage_report` 给出范围内已测/未测资产；`artex_list_companies` / `artex_add_company_scope` 维护公司维度范围。**`company` 只是分类维度，不是授权边界**：同一个 workspace 下所有任务共享一份全局资产图，子会话可按任意 company 登记资产，`artex_list_assets` / `artex_list_companies` 可列出全部公司。需要多租户隔离时按 workspace（`cwd`）或 DSH profile 分开。
 - **记录型流量与证据语义**：每任务本地记录代理（自签 CA + HTTP/HTTPS MITM，`trafficRecord`/`trafficBodyLimit`），落 `<outDir>/traffic.jsonl`；worker 提示词注入代理环境变量；`artex_traffic_search` / `artex_traffic_get` 取回。流量引用对齐原版 `TrafficRef{traffic_id, role: baseline|proof|verification|supporting, note}`（兼容 id 数组），`artex_get_finding_traffic` / `artex_bind_finding_traffic` 读写，`artex_add_hint` 可携带 `traffic_refs`。沙箱 `artex_exec` 出网走白名单代理（不 MITM），其审计日志（allow/deny/quota）导入 `traffic.jsonl` 为 `source:"sandbox"`、`protocol:"tunnel"` 的连接元数据（无正文）；`trafficMaxLines` 达阈值后轮转为 `traffic-<ts>.jsonl`（保留最近 3 份）。
-- **PreToolUse 拦截门与工具审批**：`interceptRules: [{ id, label, pattern, tools?, action: 'warn'|'stop'|'approve' }]` 挂在 `ctx.tools.guard` 上，在工具执行前判定：warn 放行并记 `violations.kind=intercept`；stop 拒绝并停任务；approve 阻断并挂起工具审批队列（`tool-approval #id`），owner 用 `artex_resolve_tool_approval` 裁决——批准后同一 tool+参数 hash 放行，拒绝后继续拒绝；态势里可见 `pending_tool_approvals`。
+- **PreToolUse 拦截门与工具审批**：`interceptRules: [{ id, label, pattern, tools?, action: 'warn'|'stop'|'approve' }]` 挂在 `ctx.tools.guard` 上，在工具执行前判定：warn 放行并记 `violations.kind=intercept`；stop 拒绝并停任务；approve 阻断并挂起工具审批队列（`tool-approval #id`），owner 用 `artex_resolve_tool_approval` 裁决——批准后同一 tool+参数 hash 放行，拒绝后继续拒绝；态势里可见 `pending_tool_approvals`。规则的正则带 `g`/`y` 标志会被剥掉（否则 `lastIndex` 让同一调用隔次漏判）。写回类 `artex_*` 豁免拦截门，但沙箱执行入口 `artex_exec` / `artex_parse` **不豁免**：规则 `tools` 写 `bash`/`pwsh`/`run_code` 也命中 `artex_exec`；两者执行前还会做 scope、产物执行特征（`artifactGuard`）与蜜标扫描，命中 stop 档/蜜标即拒绝执行并停任务。
 - **goals 子代理**：`goalsAgent` 开（默认）时总是先跑 role=`goals` 子会话拆目标 + 登记范围（调用方已给 goals 时作为参考输入提交，子代理产出的目标列表生效）；运行中 owner 可 `artex_set_goals` / `artex_set_constraints` / `artex_add_task_scope`。
 - **目标与收官**：`artex_prove_goal` 逐条证明；`artex_goal_met(reason)` 为原版全局收官（仅全部目标真正达成时由 planner 调用：未达成目标统一标 `met` 并立即 `completed`）；`artex_update_goal`（planner/owner，改文本重置 open）与 `artex_delete_goal`（owner，禁止删最后一个目标）。
 - **planner 纠偏与读面**：`artex_steer_work` / `artex_kill_work`（意图记 stopped / killed_by_planner，现场保留）；`artex_report_finding` 对 planner 开放；`artex_list_facts(q, before, limit)` 游标分页、`artex_get_worker_output(intent_id)` 取 work 最终输出。
@@ -110,7 +110,7 @@
 
 ## 执行沙箱：把"解析即执行"搬出宿主
 
-`artifact_guard` 只能减速，真正要挡的是"worker 在宿主上执行"。`sandbox` 把 worker 的执行面换掉：宿主 shell 被 toolFilter 收掉，只剩两个插件工具。
+`artifact_guard` 只能减速，真正要挡的是"worker 在宿主上执行"。`sandbox` 把 worker 的执行面换掉：宿主 shell 被 tools.guard 拒绝，只剩两个插件工具。
 
 | 档位 | worker 能做什么 | 宿主执行工具 |
 |---|---|---|
@@ -140,7 +140,7 @@
 
 | 项 | 要求 |
 |---|---|
-| DSH | `>= 0.1.6-alpha.2`（`package.json` 的 `engines.dsh`） |
+| DSH | `>= 0.3.0-rc.5 < 0.5.0`（`package.json` 的 `engines.dsh`；已在 0.3.0-rc.5 与 0.4.0-rc.1 上验证加载） |
 | Node | 22 及以上（CI 跑 Node 22） |
 | 外部服务 | 无（不依赖 Postgres/Redis/网络端口） |
 
@@ -430,7 +430,9 @@ max_workers: 3
 - 插件重载会清空进程内任务状态；历史快照仍在 `.artex/tasks/<id>/`，可按 id 重新读。
 - 跨会话读取默认关闭；`allowCrossTaskRead: true` 才放开。
 - `.artex/` 可能含证据原文（主机名、端口、命令输出片段），不要提交到公开仓库——`gitIgnoreGuard` 会尽力补 `.gitignore`，但别依赖它。
-- DSH 0.3 起 subagent 启动不再接受 `toolFilter`：角色的工具边界与任务沙箱收掉的宿主工具改由 `tools.guard` 在调用入口拒绝。planner/analyst 只保留 `artex_*` 白名单 + 原版同款基础宿主工具（planner: read/glob/grep/bash/terminal*/write/edit/apply_patch；analyst: read/glob/grep）；**所有子会话禁用 `ask_user_question`/`present`/`send_message`/`subagent` 等交互与会话控制工具**（子会话向用户提问会让本轮无意图可派）。工具仍会出现在子会话目录里（模型能看到，但调用会被拒），这是能力降级不是安全漏洞；DSH 0.3 的 web 路由默认要求认证，`/api/artex` 无 cookie 直连会得到 401，属预期行为。
+- `scope`/`allowed_targets` 的域名与 IPv6 比较都先规范化：IDN → punycode、尾点剥掉、`userinfo@` 只取真实 host、`[::ffff:8.8.8.8]` 归一到 IPv4；IPv6 支持精确条目与 `/prefix` CIDR。`isPrivateTarget` 把 `::1`、`fc00::/7`、`fe80::/10`、`ff00::/8` 与 IPv4 映射回环当内网。`evidence_refs` 工件按真实路径（realpath）校验并核对打开后的 ino/dev，符号链接/junction 指向工作区外会被拒收；`artex_parse` 的 AppContainer 暂存复制前后也会复核源文件身份。
+- `artifactGuard` / `interceptRules` 仍是对调用文本的模式扫描：拼装式、编码后的载荷能绕过；它们不替代沙箱与 `allowed_tools`。`sandbox.mode` 默认 `off`，默认配置下 worker/verifier 仍可使用宿主工具，planner 的宿主白名单包含 `bash`/`pwsh`/`write`/`edit`（与原版对齐，用于少量只读探测）；面向不可信目标时请显式设 `work` 或 `strict`。
+- DSH 0.3.0-rc.5 起（含 0.4.0-rc.1）`SubagentActivationSpec` 直接继承 `SubagentStartRequest`：`startActivation()` 的 `prompt` / `parent` / `cwd` / `signal` / `delivery` 都在顶层，不再有嵌套 `request`，也不再接受 `toolFilter`。角色的工具边界与任务沙箱收掉的宿主工具改由 `tools.guard` 在调用入口拒绝。planner/analyst 只保留 `artex_*` 白名单 + 原版同款基础宿主工具（planner: read/glob/grep/bash/terminal*/write/edit/apply_patch；analyst: read/glob/grep）；**所有子会话禁用 `ask_user_question`/`present`/`send_message`/`subagent` 等交互与会话控制工具**（子会话向用户提问会让本轮无意图可派）。工具仍会出现在子会话目录里（模型能看到，但调用会被拒），这是能力降级不是安全漏洞；DSH 0.3 的 web 路由默认要求认证，`/api/artex` 无 cookie 直连会得到 401，属预期行为。
 
 **排障**
 
@@ -499,5 +501,3 @@ ARTEX_SANDBOX_IT=1 node test/sandbox-integration.mjs   # 真起 AppContainer/WSL
 ---
 
 MIT © 见 [LICENSE](LICENSE)。上游项目：[ARTEX](https://github.com/Autumn-27/ARTEX)；宿主：[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)。
-
-

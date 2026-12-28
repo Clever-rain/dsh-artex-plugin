@@ -15,6 +15,7 @@ import { guardDenialForExecution } from './policy.js'
 import { interceptGate } from './intercept-gate.js'
 import { createArtexCommand } from './command.js'
 import { createArtexHttpDispatch } from './http-api.js'
+import { scanUntrustedContent, wrapUntrusted, CONTENT_GUARD_MAX_CHARS, UNTRUSTED_MARKER } from './guard.js'
 
 export const name = 'artex-orchestration'
 
@@ -62,12 +63,19 @@ export function apply(ctx, config = {}) {
     execution?.agent?.id !== undefined ? flags.isEnabled(String(execution.agent.id)) : true,
   )))
 
-  // 运行时工具边界：DSH 0.3 起 subagent 启动不再接受 toolFilter，角色收掉的
+  // 运行时工具边界：DSH 0.3.0-rc.5 起（含 0.4.0-rc.1）subagent 启动不再接受 toolFilter，角色收掉的
   // artex 工具与任务沙箱收掉的宿主工具必须在这里（pre-execute 之后、分发之前）拒绝。
   ctx.effect(() => ctx.tools.guard(execution => guardDenialForExecution(engine, execution)))
 
   // PreToolUse 拦截规则门（原版 guard/intercept）：命中规则时在执行前拒绝/挂审批（config.interceptRules）。
   ctx.effect(() => ctx.tools.guard(execution => interceptGate(engine, execution)))
+
+  // 入站内容护栏（目标内容里的提示注入）：工具结果进模型前统一扫描并加每任务随机 nonce 围栏。
+  // 只标注 / 围栏，不改写正文；写回类 artex_* 与模型自己的写文件工具豁免。
+  // 挂在 tools/post-execute waterfall 上：await next() 之后返回带新 content 的 accept decision
+  // （与运行时 dsh-spill-policy 同形状；它在更外层再按 token 上限做 spill）。
+  ctx.effect(() => ctx.on('tools/post-execute', (execution, result, next) =>
+    contentGuardAfterTools(engine, execution, result, next)))
 
   // 人类命令 /artex on|off|status：命令行进会话日志（command/run 含参数），即切换的可见标记。
   // 可选服务必须用 ctx.inject 等它就位——apply 时 ctx.get 可能拿不到（服务未起），
@@ -90,7 +98,7 @@ export function apply(ctx, config = {}) {
     }))
   })
 
-  // 工具是全局注册的；角色边界由 execute 内的会话身份校验 + 子会话 toolFilter 双重保证。
+  // 工具是全局注册的；角色边界由 execute 内的会话身份校验 + tools.guard 双重保证。
   ctx.effect(() => {
     const definitions = createTools({ engine, config: engine.config })
     engine.setToolNames(definitions.map(definition => definition.name))
@@ -126,6 +134,54 @@ export function apply(ctx, config = {}) {
     flags.flush()
     void engine.dispose()
   })
+}
+
+/* ----------------------------------------- 入站内容护栏（tools/post-execute） */
+
+/**
+ * 不扫描 / 不围栏的工具：写回类 artex_*（避免回环与破坏 JSON）、模型自己写文件的工具、
+ * 纯交互/调度/查询类（输出不来自目标内容）。其余工具（bash/shell/read/grep/web/browser/mcp/traffic…）
+ * 的文本输出都视为不可信外部内容。
+ */
+const CONTENT_GUARD_EXEMPT_TOOL_RE = /^(?:artex_|write$|edit$|apply_patch$|str_replace$|read_image$|ask_user_question$|session_|job_|skill$|present$|todo|timeline)/
+
+/**
+ * tools/post-execute 监听：只处理 ARTEX 任务子会话（engine.roleOf 能解析到角色）的 accept 结果，
+ * 对文本块做注入扫描并包上围栏。永不拒绝调用、不改写非文本块、异常时原样放行。
+ */
+export async function contentGuardAfterTools(engine, execution, result, next) {
+  const decision = await next()
+  try {
+    if (!decision || decision.kind !== 'accept') return decision
+    if (Object.hasOwn(decision, 'value')) return decision
+    const name = String(execution?.name ?? '')
+    if (!name || CONTENT_GUARD_EXEMPT_TOOL_RE.test(name)) return decision
+    const agentId = execution?.agent?.id
+    if (agentId === undefined) return decision
+    const role = typeof engine.roleOf === 'function' ? engine.roleOf(String(agentId)) : undefined
+    if (!role) return decision
+    const rt = engine.tasks?.get?.(role.taskId)
+    if (!rt || !rt.task || rt.finished) return decision
+    const mode = typeof engine.injectionEnforcement === 'function' ? engine.injectionEnforcement(rt.task) : 'warn'
+    if (mode === 'off') return decision
+    const content = decision.content ?? result?.content
+    if (!Array.isArray(content)) return decision
+    const nonce = typeof engine.contentNonce === 'function' ? engine.contentNonce(rt.task) : undefined
+    if (!nonce) return decision
+    let changed = false
+    const guarded = content.map((block) => {
+      if (!block || block.type !== 'text' || typeof block.text !== 'string' || block.text.trim() === '') return block
+      if (block.text.includes(`<<<${UNTRUSTED_MARKER}:`)) return block
+      const scan = scanUntrustedContent(block.text)
+      changed = true
+      return { ...block, text: wrapUntrusted(block.text, { nonce, report: scan, maxChars: CONTENT_GUARD_MAX_CHARS }) }
+    })
+    if (!changed) return decision
+    return { ...decision, content: guarded }
+  } catch (error) {
+    engine.logger?.warn?.(`[artex] content guard post-execute failed: ${error?.message || error}`)
+    return decision
+  }
 }
 
 /* ------------------------------------------------------------------ /api/artex 的 HTTP 壳

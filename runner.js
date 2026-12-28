@@ -30,19 +30,18 @@ export async function runChild(engine, rt, spec) {
     let activation
     try {
       if (spec.cwd) await mkdir(spec.cwd, { recursive: true }).catch(() => undefined)
-      // 角色 deny ∪ 任务级策略（read_only/allowed_tools）deny：DSH ≤0.2 由 spawn 的 toolFilter 落地；
-      // DSH 0.3 的 subagent 启动不再接受 toolFilter，改由 index.js 的 tools.guard 在调用入口拒绝。
-      const deny = spec.deny ?? engine.denyForTask(rt.task, spec.role)
+      // DSH 0.3.0-rc.5 起（含 0.4.0-rc.1）SubagentActivationSpec 直接继承 SubagentStartRequest：
+      // prompt/parent/cwd/signal/delivery 都在顶层，不再有嵌套 request，也不再接受 toolFilter。
+      // 角色与沙箱的工具边界由 index.js 的 tools.guard 在调用入口拒绝（见 policy.js guardDenialForExecution）。
       const request = {
         prompt: [{ type: 'text', text: spec.prompt }],
         parent,
         ...spec.cwd ? { cwd: spec.cwd } : {},
-        ...deny.length > 0 ? { toolFilter: { deny } } : {},
       }
       activation = await engine.subagents.startActivation({
         provider: engine.providerName,
         label: spec.label,
-        request,
+        ...request,
         signal: controller.signal,
         delivery: 'caller',
       })
@@ -155,4 +154,3 @@ export async function nudge(engine, rt, childId, text) {
   }
 
   /* ----------------------------------------------------------- event queue */
-

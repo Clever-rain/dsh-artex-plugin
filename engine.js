@@ -19,7 +19,7 @@ import {
   createTask, addActivity as graphAddActivity, addViolation as graphAddViolation,
 } from './graph.js'
 import { startRecordingProxy, appendTraffic, loadTraffic, maybeArchiveTraffic } from './traffic.js'
-import { compileInterceptRules } from './guard.js'
+import { compileInterceptRules, createUntrustedNonce } from './guard.js'
 import { AssetStore } from './assets.js'
 import { interruptChildren as interruptChildrenImpl, interruptChild as interruptChildImpl, runChild as runChildImpl, awaitChild as awaitChildImpl, outcome as outcomeImpl, abortOnly as abortOnlyImpl, abortOrTimeout as abortOrTimeoutImpl, nudge as nudgeImpl } from './runner.js'
 import { runLoop as runLoopImpl, finish as finishImpl, completeGracefully as completeGracefullyImpl, beginSettling as beginSettlingImpl, drain as drainImpl, plannerRound as plannerRoundImpl, dispatchWorkers as dispatchWorkersImpl, runWorker as runWorkerImpl, finishWorker as finishWorkerImpl, pushEvent as pushEventImpl, wake as wakeImpl, waitEvent as waitEventImpl, sleepOrAbort as sleepOrAbortImpl, checkStalledWorkers as checkStalledWorkersImpl } from './scheduler.js'
@@ -798,6 +798,11 @@ export class ArtexEngine {
    */
   snapshotGuardPolicy(task) {
     task.policy.artifactGuard = this.artifactEnforcement(task)
+    task.policy.injectionGuard = this.injectionEnforcement(task)
+    // 围栏 nonce 每任务一个：同一任务内所有工具结果共用一个 nonce（保 prompt cache），任务间互不相同。
+    if (typeof task.policy.untrustedNonce !== 'string' || task.policy.untrustedNonce.length < 6) {
+      task.policy.untrustedNonce = createUntrustedNonce()
+    }
     task.policy.intentGuard = this.intentGuard(task)
     task.policy.canaryTokens = this.canaryTokens(task)
     task.policy.sandboxMode = this.sandboxMode(task)
@@ -808,6 +813,21 @@ export class ArtexEngine {
   artifactEnforcement(task) {
     const mode = task?.policy?.artifactGuard || this.config.artifactGuard || 'warn'
     return ['off', 'warn', 'stop'].includes(mode) ? mode : 'warn'
+  }
+
+  /** 入站内容护栏档位（injectionGuard）：任务 policy > 插件配置，默认 warn。off=不扫描不围栏。 */
+  injectionEnforcement(task) {
+    const mode = task?.policy?.injectionGuard || this.config.injectionGuard || 'warn'
+    return ['off', 'warn', 'stop'].includes(mode) ? mode : 'warn'
+  }
+
+  /** 每任务固定的围栏 nonce（旧任务 / 恢复任务缺省时补发并写回 policy）。 */
+  contentNonce(task) {
+    if (!task || !task.policy) return undefined
+    if (typeof task.policy.untrustedNonce !== 'string' || task.policy.untrustedNonce.length < 6) {
+      task.policy.untrustedNonce = createUntrustedNonce()
+    }
+    return task.policy.untrustedNonce
   }
 
   /** 意图级审批门：任务 policy > 插件配置，默认开。 */
@@ -847,7 +867,10 @@ export class ArtexEngine {
     if (!rt || rt.finished) return
     const task = rt.task
     const enforcement = event?.enforcement
-      || (kind === 'scope' ? this.scopeEnforcement(task) : (kind === 'canary' ? 'stop' : this.artifactEnforcement(task)))
+      || (kind === 'scope' ? this.scopeEnforcement(task)
+        : kind === 'canary' ? 'stop'
+        : kind === 'injection' ? this.injectionEnforcement(task)
+        : this.artifactEnforcement(task))
     const entry = graphAddViolation(task, { kind, tool, intentId: role?.intentId ?? null, targets, misses, hits, detail, enforcement })
     const labels = hits.length > 0 ? hits : misses
     const text = {
@@ -855,6 +878,7 @@ export class ArtexEngine {
       artifact: `产物执行特征：${tool} 命中 ${labels.join(' / ')}`,
       canary: `蜜标命中：${tool} 读到 owner 放置的假凭据（${labels.join(', ')}）`,
       intercept: `拦截规则命中：${tool} 命中 ${labels.join(' / ')}`,
+      injection: `目标内容注入特征：${tool} 输出命中 ${labels.join(' / ')}`,
     }[kind] || `防线事件：${tool}`
     this.addActivity(rt, {
       intentId: entry.intentId,
@@ -871,9 +895,9 @@ export class ArtexEngine {
         : guardNudgePrompt({ kind, tool, hits: labels, enforcement })
       void this.nudge(rt, childId, prompt)
     }
-    this.pushEvent(rt, { kind: 'violation', summary: `意图 #${role?.intentId ?? '-'} ${kind === 'scope' ? '越界' : kind === 'canary' ? '蜜标命中' : kind === 'intercept' ? '拦截规则' : '产物执行特征'}（${labels.join(', ')}）` })
+    this.pushEvent(rt, { kind: 'violation', summary: `意图 #${role?.intentId ?? '-'} ${kind === 'scope' ? '越界' : kind === 'canary' ? '蜜标命中' : kind === 'intercept' ? '拦截规则' : kind === 'injection' ? '内容注入' : '产物执行特征'}（${labels.join(', ')}）` })
     if (enforcement === 'stop' || kind === 'canary') {
-      this.finish(rt, 'stopped', `${kind === 'canary' ? '蜜标命中' : kind === 'scope' ? 'scope 越界' : kind === 'intercept' ? '拦截规则命中' : '产物执行特征'}停止：${labels.join(', ')}（工具 ${tool}）`)
+      this.finish(rt, 'stopped', `${kind === 'canary' ? '蜜标命中' : kind === 'scope' ? 'scope 越界' : kind === 'intercept' ? '拦截规则命中' : kind === 'injection' ? '内容注入特征' : '产物执行特征'}停止：${labels.join(', ')}（工具 ${tool}）`)
       return
     }
     void this.persist(rt)

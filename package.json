@@ -1,12 +1,12 @@
 {
   "name": "@local/dsh-artex",
-  "version": "1.5.0",
+  "version": "1.5.2",
   "private": true,
   "license": "MIT",
   "type": "module",
   "description": "ARTEX-style dual-graph planner/worker orchestration for DeepSeek Harness",
   "engines": {
-    "dsh": ">=0.1.6-alpha.2"
+    "dsh": ">=0.3.0-rc.5 <0.5.0"
   },
   "exports": {
     ".": "./index.js",
@@ -23,6 +23,9 @@
     "session-indexer.js",
     "report.js",
     "runner.js",
+    "assets.js",
+    "traffic.js",
+    "intercept-gate.js",
     "scheduler.js",
     "analyst.js",
     "verifier.js",
@@ -54,7 +57,7 @@
     "sandbox/*"
   ],
   "scripts": {
-    "test": "node test/graph-smoke.mjs && node test/engine-smoke.mjs && node test/modes-smoke.mjs && node test/persistence-smoke.mjs && node test/security-smoke.mjs && node test/audit-regressions-smoke.mjs && node test/status-output-smoke.mjs && node test/view-api-smoke.mjs && node test/roadmap-smoke.mjs && node test/sandbox-smoke.mjs && node test/hardening-smoke.mjs && node test/parity-smoke.mjs",
+    "test": "node test/graph-smoke.mjs && node test/engine-smoke.mjs && node test/modes-smoke.mjs && node test/persistence-smoke.mjs && node test/security-smoke.mjs && node test/audit-regressions-smoke.mjs && node test/status-output-smoke.mjs && node test/view-api-smoke.mjs && node test/roadmap-smoke.mjs && node test/sandbox-smoke.mjs && node test/hardening-smoke.mjs && node test/parity-smoke.mjs && node test/content-guard-smoke.mjs",
     "bench": "node test/prompt-size.mjs",
     "test:sandbox-it": "node test/sandbox-integration.mjs"
   },
@@ -66,7 +69,6 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-runtime",
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-conversation"
       ]

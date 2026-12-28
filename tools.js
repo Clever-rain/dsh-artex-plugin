@@ -1,6 +1,6 @@
 /**
  * 模型可见的 ARTEX 工具集：按域组合 control / read / planner / worker / analysis。
- * 角色边界由各工具 execute 内的身份校验 + 子会话 toolFilter 双重保证。
+ * 角色边界由各工具 execute 内的身份校验 + tools.guard 双重保证。
  */
 
 import { controlTools } from './tools/control.js'

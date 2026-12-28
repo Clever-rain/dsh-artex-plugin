@@ -1,7 +1,7 @@
 /**
  * 沙箱工具组：artex_exec / artex_parse。
  *
- * 这两个工具是沙箱启用后 worker 唯一的执行入口。宿主 shell 已被 toolFilter 收掉，
+ * 这两个工具是沙箱启用后 worker 唯一的执行入口。宿主 shell 已被 tools.guard 拒绝，
  * 所以"能跑什么"由这里决定：工作命令进 unshare/AppContainer，解析只进无网沙箱。
  */
 
@@ -9,6 +9,7 @@ import { isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:pa
 import { mkdirSync, realpathSync } from 'node:fs'
 
 import { artifact, describe, integer, requireRole, resolve, liveRuntime } from '../tools-shared.js'
+import { sandboxExecDenial } from '../intercept-gate.js'
 
 /** 把沙箱执行结果整理成模型可读文本（输出已在沙箱层截断）。 */
 function formatRun({ backend, code, out, err, ms, timeout, proxy }) {
@@ -85,6 +86,9 @@ export function sandboxTools({ engine }) {
         if (!engine.sandbox || mode === 'off' || mode === 'parse') {
           throw new Error('本任务未启用工作沙箱（sandbox.mode 需要 work 或 strict）；宿主执行工具已被收掉，不能退回宿主执行')
         }
+        // 沙箱执行入口的防线扫描：scope / 产物执行特征 / 蜜标（interceptRules 由 tools.guard 先判）。
+        const denial = sandboxExecDenial(engine, rt, role, 'artex_exec', `artex_exec ${JSON.stringify(args)}`)
+        if (denial) throw new Error(denial)
         const work = workDirOf(task)
         const auditPath = join(task.outDir, 'sandbox-audit.jsonl')
         const allow = Array.isArray(task.policy?.allowedTargets) ? task.policy.allowedTargets : []
@@ -151,6 +155,8 @@ export function sandboxTools({ engine }) {
         }
         const raw = String(args.artifact || '').trim()
         if (!raw) throw new Error('artifact 不能为空')
+        const parseDenial = sandboxExecDenial(engine, rt, role, 'artex_parse', `artex_parse ${JSON.stringify(args)}`)
+        if (parseDenial) throw new Error(parseDenial)
         const path = resolveArtifactPath(task, raw)
         const result = await engine.sandbox.parse({
           artifact: path,
@@ -172,4 +178,3 @@ export function sandboxTools({ engine }) {
     }),
   ]
 }
-

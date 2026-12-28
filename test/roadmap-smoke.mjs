@@ -5,7 +5,8 @@
  */
 
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises'
+import { symlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash } from 'node:crypto'
@@ -57,6 +58,23 @@ const v3 = scopeCheck([], 'curl https://anything.com')
 assert.equal(v3.enabled, false, '空 scope = 未启用')
 const v4 = scopeCheck(scopeList, 'ssh 10.1.2.3 && curl 127.0.0.1')
 assert.equal(v4.ok, true, 'CIDR 内 + 回环不算越界')
+
+// 非规范目标不能被漏抽：IPv6 字面量、Unicode IDN、userinfo 后的真实主机、十进制 IPv4。
+const v5 = scopeCheck(scopeList, 'curl -g http://[2606:4700:4700::1111]/')
+assert.equal(v5.ok, false, 'IPv6 字面量不能被漏抽')
+assert.deepEqual(v5.misses, ['2606:4700:4700::1111'])
+const v6 = scopeCheck(scopeList, 'curl http://пример.рф/')
+assert.equal(v6.ok, false, 'Unicode IDN 规范化为 punycode 后判越界')
+assert.deepEqual(v6.misses, ['xn--e1afmkfd.xn--p1ai'])
+assert.deepEqual(scopeCheck(scopeList, 'curl http://example.com@134744072/').misses, ['8.8.8.8'], 'userinfo 后的十进制 IPv4 是真实主机')
+assert.deepEqual(scopeCheck(scopeList, 'curl http://example.com@[2606:4700:4700::1111]/').misses, ['2606:4700:4700::1111'], 'userinfo 后的 IPv6 是真实主机')
+assert.equal(scopeCheck(['2606:4700:4700::/48'], 'curl http://[2606:4700:4700::1111]/').ok, true, 'IPv6 CIDR 命中')
+assert.equal(scopeCheck(['2606:4700:4700::/48'], 'curl http://[2606:4700:4701::1]/').ok, false, 'IPv6 CIDR 外')
+assert.equal(scopeCheck(['8.8.8.0/24'], 'curl http://[::ffff:8.8.8.8]/').ok, true, 'IPv4 映射 IPv6 归一到 IPv4')
+assert.equal(scopeCheck(['пример.рф'], 'curl http://пример.рф/').ok, true, 'IDN scope 条目与 punycode 目标等价')
+assert.equal(isPrivateTarget('::1'), true, 'IPv6 回环算内网')
+assert.equal(isPrivateTarget('::ffff:127.0.0.1'), true, '映射回环算内网')
+assert.equal(scopeCheck(scopeList, 'curl http://[2001:db8::1]/').ok, false, '普通公网 IPv6 字面量判越界')
 
 /* ------------------------------------------------------------------ P0-2 目标审查 */
 
@@ -157,6 +175,20 @@ const artifacts = await bindArtifacts(tmpEv, [{ path: 'poc.txt', note: 'PoC 输�
 assert.equal(artifacts[0].sha256, createHash('sha256').update(payload).digest('hex'), '工件 sha256 正确')
 await assert.rejects(() => bindArtifacts(tmpEv, [{ path: 'missing.bin' }]), /不存在/, '缺失工件拒收')
 await assert.rejects(() => bindArtifacts(tmpEv, [{ path: '../outside.txt' }]), /工作区内/, '越出工作区拒收')
+
+// 符号链接 / Windows junction 指向工作区外：必须按真实路径拒收（不能只做词法前缀检查）。
+const outsideEv = await mkdtemp(join(tmpdir(), 'artex-ev-outside-'))
+await writeFile(join(outsideEv, 'secret.txt'), 'OUTSIDE-SECRET')
+const linkPath = join(tmpEv, 'link-out')
+let linked = false
+try {
+  symlinkSync(outsideEv, linkPath, process.platform === 'win32' ? 'junction' : 'dir')
+  linked = true
+} catch { /* 某些 Windows 环境不允许建符号链接：跳过该断言 */ }
+if (linked) {
+  await assert.rejects(() => bindArtifacts(tmpEv, [{ path: 'link-out/secret.txt' }]), /工作区内/, '符号链接/junction 指向工作区外应拒收')
+}
+await rm(outsideEv, { recursive: true, force: true })
 const stepTask = createTask({
   id: 't-road-4', description: 'steps', goal: 'g', goals: ['g'], constraints: [],
   ownerSession: 'o', cwd: '/tmp', outDir: '/tmp/z', limits: {},

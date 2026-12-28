@@ -67,6 +67,12 @@ export const DEFAULTS = {
    * warn=记录 + 提醒 worker；stop=命中即停任务。检测在工具调用事件上做，不是执行前拦截。
    */
   artifactGuard: 'warn',
+  /**
+   * 入站内容护栏（目标内容里的提示注入）：off|warn|stop。
+   * 工具输出 / 目标响应进模型前做注入特征扫描并加每任务随机 nonce 围栏（只标注、不改正文）；
+   * warn=标注 + 记录 + 提醒 worker；stop=命中即停任务。
+   */
+  injectionGuard: 'warn',
   /** 意图级确定性审批门：summary 命中"装包/反序列化/编译扩展/跑字节码"时自动挂审批。 */
   intentGuard: true,
   /** 蜜标值（owner 在环境里放假凭据时填）：worker 读到即视为产物执行链已通，直接停任务。 */
@@ -98,6 +104,7 @@ const ENUMS = {
   viewMode: ['planner', 'hybrid', 'analyst'],
   scopeEnforcement: ['warn', 'stop', 'off'],
   artifactGuard: ['off', 'warn', 'stop'],
+  injectionGuard: ['off', 'warn', 'stop'],
 }
 
 /**

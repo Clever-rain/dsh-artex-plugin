@@ -9,7 +9,7 @@ import { createTask, addIntents, recordFact, reportFinding, updateFindingReport,
 import { addAssets, listAssets, addTaskScope, untestedAssets, assetCoverage } from '../assets.js'
 import { startRecordingProxy, createCertificateAuthority, appendTraffic, searchTraffic, getTraffic, loadTraffic, importSandboxAudit, maybeArchiveTraffic, listTrafficArchives } from '../traffic.js'
 import { compileInterceptRules, scanInterceptRules } from '../guard.js'
-import { interceptGate } from '../intercept-gate.js'
+import { interceptGate, sandboxExecDenial } from '../intercept-gate.js'
 import { resolveToolApproval, addHint } from '../model.js'
 import { AssetStore, deriveHierarchy } from '../assets.js'
 import { writeReportFiles, renderHtmlReport, renderSarif } from '../report.js'
@@ -122,6 +122,12 @@ assert.ok(ROLE_ALLOW.planner.includes('artex_add_task_scope') && ROLE_ALLOW.plan
   assert.equal(scanInterceptRules('nmap -p- 10.0.0.1', 'read', rules).hits.length, 0, 'tools 过滤生效')
   const hitApprove = scanInterceptRules('curl -X DELETE /api/user/1', 'bash', rules)
   assert.equal(hitApprove.action, 'approve')
+
+  // g 标志不能保留 lastIndex：同一规则连续 test 必须每次都命中（否则 stop 规则隔次失效）。
+  const gRules = compileInterceptRules([{ id: 'g-flag', label: 'g 标志规则', pattern: '/evil\\.com/g', action: 'stop' }], { warn: () => {} })
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal(scanInterceptRules('curl http://evil.com/', 'bash', gRules).hits.length, 1, `g 标志规则第 ${i + 1} 次仍应命中`)
+  }
 }
 
 /* -------------------------------------------------- 记录型流量代理 + 存储 */
@@ -286,6 +292,105 @@ assert.ok(ROLE_ALLOW.planner.includes('artex_add_task_scope') && ROLE_ALLOW.plan
   // 非 ARTEX 子会话 / artex_* 工具豁免
   assert.equal(interceptGate(engine, { name: 'bash', arguments: 'nmap', agent: { id: 'owner' } }), undefined)
   assert.equal(interceptGate(engine, execOf('artex_record_fact', { summary: 'nmap' })), undefined)
+
+  // 沙箱执行入口不是写回工具：artex_exec / artex_parse 必须过拦截门；
+  // 规则里 tools 限定 bash/pwsh/run_code 时，artex_exec 视作同一执行入口。
+  rt.finished = false; finishedReason = null
+  assert.match(String(interceptGate(engine, execOf('artex_exec', { command: 'nmap -sV target' }))), /stop/, 'artex_exec 命中 stop 规则')
+  assert.equal(finishedReason, 'intercept')
+  rt.finished = false; finishedReason = null
+  const violationsBefore = violations.length
+  assert.equal(interceptGate(engine, execOf('artex_exec', { command: 'ls -la' })), undefined, 'warn 规则放行 artex_exec')
+  assert.equal(violations.length, violationsBefore + 1)
+  assert.equal(violations[violations.length - 1].tool, 'artex_exec', 'warn 记录的工具名是 artex_exec')
+  assert.match(String(interceptGate(engine, execOf('artex_parse', { artifact: 'x.bin', command: 'curl -X DELETE /api/user/1' }))), /tool-approval/, 'artex_parse 过审批门')
+  rt.finished = true // 恢复原测试状态
+}
+
+/* ------------------------------------------------ 沙箱执行入口的防线扫描（scope/artifact/canary） */
+{
+  const makeRt = (policy) => ({ task: { id: 't-sbx', policy }, finished: false })
+  const calls = []
+  const engine = {
+    scopeEnforcement: () => 'stop',
+    artifactEnforcement: () => 'stop',
+    canaryTokens: () => ['CANARY-SECRET-1234'],
+    flagScopeViolation: (rt, _role, name, verdict) => { calls.push({ kind: 'scope', name, misses: verdict.misses }); rt.finished = true },
+    flagGuardViolation: (rt, _role, ev) => { calls.push({ kind: ev.kind, hits: ev.hits }); if (ev.enforcement === 'stop') rt.finished = true },
+  }
+  const role = { role: 'worker', taskId: 't-sbx', intentId: 1 }
+
+  // scope：沙箱内 curl 非规范 IPv6 目标（allowedTargets 只含 example.com）应停任务并拒绝执行
+  let rt = makeRt({ allowedTargets: ['example.com'] })
+  const scopeDenial = sandboxExecDenial(engine, rt, role, 'artex_exec', 'artex_exec {"command":"curl -g http://[2606:4700:4700::1111]/"}')
+  assert.match(String(scopeDenial), /scope 越界/)
+  assert.equal(rt.finished, true)
+  assert.deepEqual(calls.pop(), { kind: 'scope', name: 'artex_exec', misses: ['2606:4700:4700::1111'] })
+
+  // 白名单内目标放行
+  rt = makeRt({ allowedTargets: ['example.com'] })
+  assert.equal(sandboxExecDenial(engine, rt, role, 'artex_exec', 'artex_exec {"command":"curl http://example.com/"}'), undefined)
+  assert.equal(rt.finished, false)
+
+  // artifact：沙箱里 pickle.load 应被产物执行检测拦下（stop 档 → 不执行）
+  rt = makeRt({})
+  const artifactDenial = sandboxExecDenial(engine, rt, role, 'artex_exec', 'artex_exec {"command":"python3 -c \\"import pickle; pickle.load(open(\'b.pkl\',\'rb\'))\\""}')
+  assert.match(String(artifactDenial), /产物执行特征/)
+  assert.equal(rt.finished, true)
+  assert.equal(calls.pop().kind, 'artifact')
+
+  // 蜜标：参数里出现 owner 放的假凭据 → 停任务并拒绝
+  rt = makeRt({})
+  const canaryDenial = sandboxExecDenial(engine, rt, role, 'artex_exec', 'artex_exec {"command":"curl -H X-Key:CANARY-SECRET-1234 http://example.com/"}')
+  assert.match(String(canaryDenial), /蜜标/)
+  assert.equal(rt.finished, true)
+  assert.equal(calls.pop().kind, 'canary')
+
+  // warn 档：记录但不阻断，不返回拒绝原因
+  calls.length = 0
+  const warnEngine = { ...engine, artifactEnforcement: () => 'warn', flagGuardViolation: (r, _role, ev) => calls.push({ kind: ev.kind, enforcement: ev.enforcement }) }
+  rt = makeRt({})
+  assert.equal(sandboxExecDenial(warnEngine, rt, role, 'artex_parse', 'artex_parse {"command":"python3 -c \\"import pickle; pickle.load(open(\'b.pkl\',\'rb\'))\\""}'), undefined, 'warn 档只记录')
+  assert.equal(rt.finished, false)
+  assert.deepEqual(calls.at(-1), { kind: 'artifact', enforcement: 'warn' })
+}
+
+/* ------------------------------------------------ artex_exec 工具接线：被防线拒绝时不进沙箱 */
+{
+  const t = newTask()
+  t.policy = { ...t.policy, allowedTargets: ['example.com'], sandboxMode: 'work' }
+  const rt = { task: t, finished: false, children: new Map(), events: [], running: new Map(), abort: new AbortController() }
+  let execCalls = 0
+  let scopeMisses
+  const engine = {
+    config: DEFAULTS,
+    roleOf: (id) => (id === 'w1' ? { role: 'worker', taskId: t.id, intentId: 1 } : undefined),
+    resolveTask: async () => t,
+    liveTask: () => rt,
+    sandboxMode: () => 'work',
+    scopeEnforcement: () => 'stop',
+    artifactEnforcement: () => 'off',
+    canaryTokens: () => [],
+    flagScopeViolation: (_rt, _role, _name, verdict) => { scopeMisses = verdict.misses; rt.finished = true },
+    flagGuardViolation: () => { rt.finished = true },
+    addActivity: () => {}, persist: () => {}, pushEvent: () => {},
+    recordSandboxUsage: () => {},
+    sandbox: { async exec() { execCalls += 1; return { backend: 'fake', code: 0, out: 'hi', err: '', ms: 1 } } },
+  }
+  const map = new Map(createTools({ engine, config: DEFAULTS }).map(tool => [tool.name, tool]))
+  await assert.rejects(
+    async () => map.get('artex_exec').execute({ task_id: t.id, command: 'curl -g http://[2606:4700:4700::1111]/' }, { agent: { id: 'w1' } }),
+    /scope 越界/,
+    '越界的 artex_exec 调用应在进沙箱前被拒绝',
+  )
+  assert.deepEqual(scopeMisses, ['2606:4700:4700::1111'])
+  assert.equal(execCalls, 0, '被防线拒绝时不得触发 engine.sandbox.exec')
+
+  // 白名单内命令正常进沙箱
+  rt.finished = false
+  const ok = await map.get('artex_exec').execute({ task_id: t.id, command: 'curl http://example.com/' }, { agent: { id: 'w1' } })
+  assert.match(ok.text, /exit=0/)
+  assert.equal(execCalls, 1)
 }
 
 /* ------------------------------------------------ goals 编辑 / 删除 / goal_met */

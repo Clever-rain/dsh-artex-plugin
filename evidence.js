@@ -7,11 +7,50 @@
  */
 
 import { createHash } from 'node:crypto'
-import { open, stat } from 'node:fs/promises'
-import { resolve, sep } from 'node:path'
+import { open, realpath, stat } from 'node:fs/promises'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 
 /** 单工件哈希读取上限：更大的文件只给大小不给哈希（避免为算哈希读爆内存）。 */
 const MAX_HASH_BYTES = 64 * 1024 * 1024
+
+/** candidate 是否在 root 之内（按路径分段比较，避免 root 前缀误判）。 */
+function isInside(root, candidate) {
+  const rel = relative(root, candidate)
+  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel))
+}
+
+/**
+ * 打开并校验工件：先打开拿 fd，再解析真实路径并核对 ino/dev 一致。
+ * 顺序刻意是 open → realpath → stat：这样"路径在检查之后被换成指向外面的符号链接/junction"
+ * 会表现为真实路径越界，或打开的文件与真实路径文件 ino/dev 不一致，两种都拒收。
+ * （旧实现先 stat 再 open，且完全是词法前缀检查，静态 junction 就能把外部文件读出来。）
+ */
+async function openVerifiedArtifact(root, rawPath) {
+  const abs = resolve(root, rawPath)
+  if (!isInside(root, abs)) throw new Error(`evidence_refs 工件必须位于任务工作区内：${rawPath}`)
+  let handle
+  try {
+    handle = await open(abs, 'r')
+  } catch (error) {
+    if (error?.code === 'ENOENT') throw new Error(`evidence_refs 工件不存在或不是文件：${rawPath}`)
+    throw error
+  }
+  let real
+  try {
+    const opened = await handle.stat({ bigint: true })
+    if (!opened.isFile()) throw new Error(`evidence_refs 工件不存在或不是文件：${rawPath}`)
+    real = await realpath(abs)
+    if (!isInside(root, real)) throw new Error(`evidence_refs 工件必须位于任务工作区内：${rawPath}（真实路径指向工作区外）`)
+    const info = await stat(real, { bigint: true })
+    if (!info.isFile() || info.dev !== opened.dev || info.ino !== opened.ino) {
+      throw new Error(`evidence_refs 工件在校验期间发生变化，已拒收：${rawPath}`)
+    }
+    return { handle, opened }
+  } catch (error) {
+    await handle.close().catch(() => undefined)
+    throw error
+  }
+}
 
 /**
  * 校验并固化工件引用。
@@ -21,37 +60,37 @@ const MAX_HASH_BYTES = 64 * 1024 * 1024
  */
 export async function bindArtifacts(cwd, artifacts) {
   const out = []
-  const root = resolve(cwd)
+  const lexicalRoot = resolve(cwd)
+  const root = await realpath(lexicalRoot).catch(() => lexicalRoot)
   for (const item of Array.isArray(artifacts) ? artifacts : []) {
     const rawPath = String(item?.path ?? '').trim()
     if (!rawPath) throw new Error('evidence_refs.artifacts[].path 不能为空')
-    const abs = resolve(root, rawPath)
-    if (abs !== root && !abs.startsWith(root + sep)) {
-      throw new Error(`evidence_refs 工件必须位于任务工作区内：${rawPath}`)
-    }
-    const info = await stat(abs).catch(() => undefined)
-    if (!info || !info.isFile()) {
-      throw new Error(`evidence_refs 工件不存在或不是文件：${rawPath}`)
-    }
+    const { handle, opened } = await openVerifiedArtifact(root, rawPath)
+    const size = Number(opened.size)
     const entry = {
       path: rawPath,
       note: item?.note ? String(item.note).slice(0, 200) : '',
-      bytes: info.size,
+      bytes: size,
     }
-    if (info.size <= MAX_HASH_BYTES) {
-      const hash = createHash('sha256')
-      const handle = await open(abs, 'r')
-      try {
-        const buffer = Buffer.alloc(info.size)
-        await handle.read(buffer, 0, info.size, 0)
-        hash.update(buffer)
-      } finally {
-        await handle.close().catch(() => undefined)
+    try {
+      if (size <= MAX_HASH_BYTES) {
+        const hash = createHash('sha256')
+        const buffer = Buffer.alloc(size)
+        let total = 0
+        while (total < size) {
+          const { bytesRead } = await handle.read(buffer, total, size - total, total)
+          if (bytesRead <= 0) break
+          total += bytesRead
+        }
+        if (total > 0) hash.update(buffer.subarray(0, total))
+        entry.bytes = total
+        entry.sha256 = hash.digest('hex')
+      } else {
+        entry.sha256 = undefined
+        entry.note = `${entry.note}${entry.note ? ' ' : ''}(超过 64MB，未计算哈希)`
       }
-      entry.sha256 = hash.digest('hex')
-    } else {
-      entry.sha256 = undefined
-      entry.note = `${entry.note}${entry.note ? ' ' : ''}(超过 64MB，未计算哈希)`
+    } finally {
+      await handle.close().catch(() => undefined)
     }
     out.push(entry)
   }

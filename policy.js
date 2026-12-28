@@ -85,7 +85,7 @@ export const ROLE_ALLOW = {
     'artex_add_assets', 'artex_list_assets', 'artex_list_untested_assets',
     'artex_traffic_search', 'artex_traffic_get', 'artex_list_findings', 'artex_update_finding_report',
     'artex_list_facts', 'artex_get_worker_output', 'artex_get_finding_traffic', 'artex_bind_finding_traffic', 'artex_list_companies',
-    // 沙箱启用后，worker 的执行只走这两个工具（宿主执行工具被 toolFilter 收掉）。
+    // 沙箱启用后，worker 的执行只走这两个工具（宿主执行工具被 tools.guard 拒绝）。
     'artex_exec', 'artex_parse',
   ],
   analyst: [
@@ -107,7 +107,7 @@ export const ROLE_ALLOW = {
   goals: ['artex_graph_overview', 'artex_node_detail', 'artex_set_goals', 'artex_add_task_scope', 'artex_add_assets', 'artex_list_assets'],
 }
 
-/** 该角色应被 toolFilter 收掉的工具（只列 artex_*，内置工具不受影响）。 */
+/** 该角色应被禁用的工具（只列 artex_*，内置工具不受影响）。 */
 export function denyForRole(role, toolNames = TOOL_NAMES) {
   const allow = new Set(ROLE_ALLOW[role] || [])
   return toolNames.filter(name => !allow.has(name))
@@ -154,7 +154,7 @@ export function hostAllowForRole(role) {
 /**
  * 任务级沙箱策略落成工具的 deny 名（P0-4）。
  * 已知写/执行类宿主工具名：各 Harness profile 不完全一致，收掉不存在的名字是无害 no-op，
- * 主作用是把确定性边界写进 spawn 的 toolFilter，而不是只写进提示词。
+ * 主作用是产出确定性 deny 清单（供 tools.guard 在调用入口拒绝），而不是只写进提示词。
  * read_only、allowed_tools 任一开启即生效；allowed_tools 在白名单里优先级高于 read_only 收名单。
  */
 export const HOST_WRITE_TOOL_NAMES = [
@@ -167,7 +167,7 @@ export const HOST_WRITE_TOOL_NAMES = [
   'present', 'job_kill',
 ]
 
-/** 计算任务策略 toolFilter deny：read_only/allowed_tools 之外的写类宿主工具；artex_* 走角色白名单。 */
+/** 计算任务策略 deny：read_only/allowed_tools 之外的写类宿主工具；artex_* 走角色白名单。 */
 export function policyDenyForTask(policy = {}, role, toolNames = TOOL_NAMES) {
   const denied = new Set(denyForRole(role, toolNames))
   for (const name of ROLE_HOST_DENY) denied.add(name)
@@ -222,7 +222,7 @@ export function sandboxDenyForMode(mode) {
 }
 
 /**
- * 子会话的工具边界（DSH 0.3 起 subagent 启动不再接受 toolFilter）：
+ * 子会话的工具边界（DSH 0.3.0-rc.5 起含 0.4.0-rc.1，subagent 启动不再接受 toolFilter）：
  * 角色收掉的 artex 工具与任务沙箱收掉的宿主工具，在调用入口拒绝。
  * @returns 拒绝原因；undefined 表示不是子会话或不在 deny 清单里。
  */
