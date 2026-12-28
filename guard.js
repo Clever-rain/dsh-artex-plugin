@@ -827,7 +827,9 @@ export function isPlaceholderTarget(raw) {
   const text = String(raw ?? '').trim()
   if (!text) return true
   if (/\s/.test(text) || TARGET_PLACEHOLDER_RE.test(text) || TARGET_WRAPPED_RE.test(text)) return true
-  return /^[<{[$]/.test(text) && !/^\[[0-9a-f:.]+\]/.test(text)
+  // 方括号 IPv6（可带 :port 与 /prefix，大小写不限）是合法 scope 条目，不算占位符；必须含冒号。
+  if (/^[<{[$]/.test(text)) return !/^\[[0-9a-f:.]*:[0-9a-f:.]*\](?::\d+)?(?:\/\d{1,3})?$/.test(text.toLowerCase())
+  return false
 }
 
 /**

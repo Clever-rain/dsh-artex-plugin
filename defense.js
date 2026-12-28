@@ -77,7 +77,8 @@ function detectVendor(headers) {
 export function parseRetryAfter(value, now = Date.now()) {
   if (value === undefined || value === null || value === '') return null
   const text = String(value).trim()
-  if (/^\d+(?:\.\d+)?$/.test(text)) return Math.max(0, Math.ceil(Number(text)))
+  // 与 Go 侧 strconv.ParseFloat 对齐：接受正负号；负值/0 夹到 0。
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(text)) return Math.max(0, Math.ceil(Number(text)))
   const at = Date.parse(text)
   if (Number.isNaN(at)) return null
   return Math.max(0, Math.ceil((at - now) / 1000))

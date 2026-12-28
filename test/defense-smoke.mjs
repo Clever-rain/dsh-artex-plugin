@@ -17,6 +17,9 @@ assert.equal(parseRetryAfter('Mon, 28 Dec 2026 12:00:45 GMT', fixedNow), 45, 'HT
 assert.equal(parseRetryAfter('not-a-date'), null)
 assert.equal(parseRetryAfter(undefined), null)
 assert.equal(parseRetryAfter(''), null)
+assert.equal(parseRetryAfter('-5'), 0, '负秒数与 Go 侧一样夹到 0')
+assert.equal(parseRetryAfter('+30'), 30, '带正号的秒数')
+assert.equal(parseRetryAfter(' 30 '), 30, '两侧空白')
 
 /* ------------------------------------------------- 2) 防御信号分类 */
 
@@ -110,6 +113,15 @@ assert.equal(isPlaceholderTarget('example.com'), false)
 assert.equal(isPlaceholderTarget('*.example.com'), false)
 assert.equal(isPlaceholderTarget('10.0.0.0/8'), false)
 assert.equal(isPlaceholderTarget('[2001:db8::1]'), false, '方括号 IPv6 不是占位符')
+assert.equal(isPlaceholderTarget('[2001:DB8::1]'), false, '大写方括号 IPv6 不是占位符')
+assert.equal(isPlaceholderTarget('[2001:DB8::1]:443'), false, '方括号 IPv6 + 端口不是占位符')
+assert.equal(isPlaceholderTarget('[2001:db8::1]/64'), false, '方括号 IPv6 + 前缀不是占位符')
+assert.equal(isPlaceholderTarget('[bad]'), true, '非 IPv6 方括号串是非法输入')
+{
+  const { kept, dropped } = filterTargetEntries(['[2001:DB8::1]:443', '[2001:db8::1]', 'null'])
+  assert.deepEqual(kept, ['[2001:DB8::1]:443'], '大写 IPv6 不应被误删，且与同类条目去重')
+  assert.equal(dropped.length, 2)
+}
 
 {
   const { kept, dropped } = filterTargetEntries([
