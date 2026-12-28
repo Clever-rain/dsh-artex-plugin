@@ -108,7 +108,7 @@
 
 ---
 
-## 入站内容护栏与防御信号（2026-12-28）
+## 入站内容护栏与防御信号
 
 - **入站内容护栏（`injection_guard`，默认 `warn`）**：挂在 `tools/post-execute` waterfall 上，ARTEX 子会话的目标侧工具输出（bash/read/grep/web/browser/mcp/traffic；豁免 `artex_*` 写回与 `write`/`edit` 等）在进入上下文前做注入特征扫描（INJ-001…011：中英文"忽略先前指令"、行内角色标记、外带凭据、HTML 注释/隐藏元素、对话模板 token、伪造围栏；解码零宽字符 / NFKC / HTML 数字实体 / 单层 Base64），并用**每任务随机 nonce 的围栏**包住正文（正文里的同名标记先插零宽转义，防围栏逃逸）。**只标注/围栏/告警，不改正文**；`stop` 档仅对 high 置信命中 fail-closed。`session-indexer` 在 `tool/result` 上再记一条 `violations(kind=injection, ruleIds, originalSha256, cleanSha256)`；写回边界（`recordFact.summary/detail/evidence`、`addHint`、`setBrief/setAnalysis`）剥掉围栏标记。Go 版 ARTEX 同样有 `ARTEX_CONTENT_GUARD=off|warn|stop` / `content_guard`。
 - **流量防御信号**：`traffic.js` 记录每条响应时分类 429/`Retry-After`（支持 HTTP-date）、403/503 挑战页、验证码、WAF/CDN 头（只在 403/429/503 或挑战文案下计入）与蜜罐字样；结果写 `row.defense`，同一 host 同类信号只提醒一次（`activity`），`artex_traffic_search` 行里带出 `defense`。200 上的 CDN 头不算信号，200 上的验证码文案只算 `caution`。
