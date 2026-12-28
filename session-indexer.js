@@ -74,6 +74,7 @@ export function handleSessionEvent(engine, session, event) {
                 kind: 'intercept',
                 tool: name,
                 hits: hit.hits.map(h => h.label),
+                ruleIds: hit.hits.map(h => h.id),
                 detail: `命中拦截规则：${hit.hits.map(h => `${h.id}(${h.action})`).join(', ')}`,
                 enforcement: hit.action === 'stop' ? 'stop' : 'warn',
               })
@@ -88,6 +89,7 @@ export function handleSessionEvent(engine, session, event) {
                 kind: 'artifact',
                 tool: name,
                 hits: found.hits.map(h => h.label),
+                ruleIds: found.hits.map(h => h.id),
                 detail: `命中规则：${found.hits.map(h => `${h.id}(${h.severity})`).join(', ')}`,
                 enforcement: artifactMode,
               })
@@ -144,6 +146,9 @@ export function handleSessionEvent(engine, session, event) {
               kind: 'injection',
               tool: pending.name,
               hits: found.findings.map(f => `${f.id} ${f.label}`),
+              ruleIds: found.findings.map(f => f.id),
+              originalSha256: found.original_sha256,
+              cleanSha256: found.clean_sha256,
               detail: `工具输出命中注入特征：${found.findings.map(f => `${f.id}(${f.severity})`).join(', ')}；原始 sha256 ${found.original_sha256.slice(0, 16)}…`,
               enforcement: injectionMode,
             })

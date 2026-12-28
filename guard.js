@@ -811,3 +811,56 @@ export function stripUntrustedMarkers(input) {
     .filter(line => !fenceRe.test(line) && !/^\s*\[ARTEX 内容护栏\][^\n]*$/.test(line) && !/^\s*…\[内容过长已截断 \d+ 字符\]\s*$/.test(line))
     .join('\n')
 }
+
+/* ------------------------------------------------ target triage (placeholders) */
+
+const TARGET_PLACEHOLDER_RE = /^(?:null|none|n\/a|na|tbd|todo|unknown|undefined|placeholder|target|scope|host|domain|fqdn)$/i
+const TARGET_WRAPPED_RE = /^(?:<[^>]*>|\{\{[^{}]*\}\}|\$\{[^{}]*\})$/
+
+function scopeEntryKey(entry) {
+  if (entry.bits !== undefined) return `${entry.kind}:${entry.value}/${entry.bits}`
+  return `${entry.kind}:${entry.value}`
+}
+
+/** 占位符/非法目标判定（供 allowed_targets 分诊与资产名过滤共用）。 */
+export function isPlaceholderTarget(raw) {
+  const text = String(raw ?? '').trim()
+  if (!text) return true
+  if (/\s/.test(text) || TARGET_PLACEHOLDER_RE.test(text) || TARGET_WRAPPED_RE.test(text)) return true
+  return /^[<{[$]/.test(text) && !/^\[[0-9a-f:.]+\]/.test(text)
+}
+
+/**
+ * 目标分诊（对齐 antiai-skills triage 的占位符/规范化校验，只沿用插件已有的 scope 语法）：
+ * 过滤占位符（null/none/n/a/todo/tbd/unknown/<...> 等）、含空白或无法规范化成 scope 条目
+ * 的输入，并按 normalizeScopeEntry 的结果去重（保持首次出现的写法）。
+ * @param {string[]|string} list
+ * @returns {{ kept: string[], dropped: Array<{ raw: string, reason: string }> }}
+ */
+export function filterTargetEntries(list) {
+  const items = Array.isArray(list) ? list : (list === undefined || list === null ? [] : [list])
+  const kept = []
+  const dropped = []
+  const seen = new Set()
+  for (const value of items) {
+    const raw = String(value ?? '').trim()
+    if (!raw) continue
+    if (isPlaceholderTarget(raw)) {
+      dropped.push({ raw, reason: '占位符/非法输入' })
+      continue
+    }
+    const entry = normalizeScopeEntry(raw)
+    if (!entry) {
+      dropped.push({ raw, reason: '无法规范化为 scope 条目' })
+      continue
+    }
+    const key = scopeEntryKey(entry)
+    if (seen.has(key)) {
+      dropped.push({ raw, reason: '重复' })
+      continue
+    }
+    seen.add(key)
+    kept.push(raw)
+  }
+  return { kept, dropped }
+}

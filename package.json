@@ -25,6 +25,7 @@
     "runner.js",
     "assets.js",
     "traffic.js",
+    "defense.js",
     "intercept-gate.js",
     "scheduler.js",
     "analyst.js",
@@ -57,7 +58,7 @@
     "sandbox/*"
   ],
   "scripts": {
-    "test": "node test/graph-smoke.mjs && node test/engine-smoke.mjs && node test/modes-smoke.mjs && node test/persistence-smoke.mjs && node test/security-smoke.mjs && node test/audit-regressions-smoke.mjs && node test/status-output-smoke.mjs && node test/view-api-smoke.mjs && node test/roadmap-smoke.mjs && node test/sandbox-smoke.mjs && node test/hardening-smoke.mjs && node test/parity-smoke.mjs && node test/content-guard-smoke.mjs",
+    "test": "node test/graph-smoke.mjs && node test/engine-smoke.mjs && node test/modes-smoke.mjs && node test/persistence-smoke.mjs && node test/security-smoke.mjs && node test/audit-regressions-smoke.mjs && node test/status-output-smoke.mjs && node test/view-api-smoke.mjs && node test/roadmap-smoke.mjs && node test/sandbox-smoke.mjs && node test/hardening-smoke.mjs && node test/parity-smoke.mjs && node test/content-guard-smoke.mjs && node test/defense-smoke.mjs",
     "bench": "node test/prompt-size.mjs",
     "test:sandbox-it": "node test/sandbox-integration.mjs"
   },

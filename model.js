@@ -3,7 +3,7 @@
  * 纯数据函数，不依赖文件系统（guard.js 同样是纯函数层，可互引）。
  */
 
-import { redactText, lintIntentRisk, stripUntrustedMarkers } from './guard.js'
+import { redactText, lintIntentRisk, stripUntrustedMarkers, filterTargetEntries } from './guard.js'
 
 const now = () => Date.now()
 
@@ -28,12 +28,16 @@ export function normalizePolicy(policy = {}) {
     ? (policy.sandboxMode ?? policy.sandbox_mode)
     : undefined
   const maxTokensPerIntent = Number(policy.maxTokensPerIntent ?? policy.max_tokens_per_intent)
+  // 目标分诊：allowed_targets 先过占位符/合法性/规范化去重（见 guard.filterTargetEntries）。
+  const targetTriage = filterTargetEntries(clean(policy.allowedTargets ?? policy.allowed_targets))
   return {
     allowedTools: clean(policy.allowedTools ?? policy.allowed_tools),
     readOnly: policy.readOnly === true || policy.read_only === true,
     allowedPaths: clean(policy.allowedPaths ?? policy.allowed_paths),
     // P0 防线：目标白名单（域名/IP/CIDR），引擎在 worker 工具调用上做确定性越界检测。
-    allowedTargets: clean(policy.allowedTargets ?? policy.allowed_targets),
+    allowedTargets: targetTriage.kept,
+    // 分诊剔除项（占位符/非法/重复）：引擎启动时记一条活动，便于回看输入为何被丢弃。
+    scopeDropped: targetTriage.dropped,
     // 越界处置：warn=记录+提醒；stop=停任务；off=只提示词约束。undefined=继承插件配置。
     scopeEnforcement: enforcement,
     // 产物执行检测档位（ArtexPot 类攻击）：undefined=继承插件配置。
@@ -427,14 +431,24 @@ export function lastToolApproval(task, tool, textHash) {
 export function addViolation(task, input) {
   task.violations = Array.isArray(task.violations) ? task.violations : []
   const kind = ['scope', 'artifact', 'canary', 'intercept', 'injection'].includes(input.kind) ? input.kind : 'scope'
+  // 契约：稳定 rule id（INJ-/AG-/ACT- 等）+ 内容哈希，便于报告追溯与回归测试。
+  const inferred = (Array.isArray(input.hits) ? input.hits : [])
+    .map(h => (String(h).match(/^[A-Za-z]+-\d+/) || [])[0])
+    .filter(Boolean)
+  const ruleIds = [...new Set([...(Array.isArray(input.ruleIds) ? input.ruleIds : []), ...inferred]
+    .map(String).filter(Boolean))].slice(0, 12)
+  const sha = (value) => (typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value) ? value.toLowerCase() : undefined)
   const entry = {
     kind,
     tool: String(input.tool || ''),
     intentId: input.intentId ? Number(input.intentId) : null,
     targets: (Array.isArray(input.targets) ? input.targets : []).slice(0, 10),
     misses: (Array.isArray(input.misses) ? input.misses : []).slice(0, 10),
-    // 产物/蜜标命中的规则标签（scope 事件为空）。
+    // 产物/蜜标/注入命中的规则标签（scope 事件为空）。
     hits: (Array.isArray(input.hits) ? input.hits : []).slice(0, 10),
+    ...(ruleIds.length > 0 ? { ruleIds } : {}),
+    ...(sha(input.originalSha256) ? { originalSha256: sha(input.originalSha256) } : {}),
+    ...(sha(input.cleanSha256) ? { cleanSha256: sha(input.cleanSha256) } : {}),
     detail: input.detail ? String(input.detail).slice(0, 500) : undefined,
     enforcement: input.enforcement || 'warn',
     at: now(),

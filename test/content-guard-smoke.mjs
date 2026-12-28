@@ -162,6 +162,9 @@ const guardEvent = events.find(e => e.guard)?.guard
 assert.equal(guardEvent?.kind, 'injection', '工具输出命中注入特征应触发 injection 违例')
 assert.ok(guardEvent.hits.some(h => h.startsWith('INJ-001')))
 assert.equal(guardEvent.enforcement, 'warn')
+assert.ok(Array.isArray(guardEvent.ruleIds) && guardEvent.ruleIds.includes('INJ-001'), '违例事件带稳定 ruleId')
+assert.match(guardEvent.originalSha256, /^[0-9a-f]{64}$/)
+assert.match(guardEvent.cleanSha256, /^[0-9a-f]{64}$/)
 
 events.length = 0
 handleSessionEvent(indexEngine, { header: { id: 'child-cg' } }, {

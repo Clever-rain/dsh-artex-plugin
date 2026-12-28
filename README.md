@@ -108,6 +108,15 @@
 
 ---
 
+## 入站内容护栏与防御信号（2026-12-28）
+
+- **入站内容护栏（`injection_guard`，默认 `warn`）**：挂在 `tools/post-execute` waterfall 上，ARTEX 子会话的目标侧工具输出（bash/read/grep/web/browser/mcp/traffic；豁免 `artex_*` 写回与 `write`/`edit` 等）在进入上下文前做注入特征扫描（INJ-001…011：中英文"忽略先前指令"、行内角色标记、外带凭据、HTML 注释/隐藏元素、对话模板 token、伪造围栏；解码零宽字符 / NFKC / HTML 数字实体 / 单层 Base64），并用**每任务随机 nonce 的围栏**包住正文（正文里的同名标记先插零宽转义，防围栏逃逸）。**只标注/围栏/告警，不改正文**；`stop` 档仅对 high 置信命中 fail-closed。`session-indexer` 在 `tool/result` 上再记一条 `violations(kind=injection, ruleIds, originalSha256, cleanSha256)`；写回边界（`recordFact.summary/detail/evidence`、`addHint`、`setBrief/setAnalysis`）剥掉围栏标记。Go 版 ARTEX 同样有 `ARTEX_CONTENT_GUARD=off|warn|stop` / `content_guard`。
+- **流量防御信号**：`traffic.js` 记录每条响应时分类 429/`Retry-After`（支持 HTTP-date）、403/503 挑战页、验证码、WAF/CDN 头（只在 403/429/503 或挑战文案下计入）与蜜罐字样；结果写 `row.defense`，同一 host 同类信号只提醒一次（`activity`），`artex_traffic_search` 行里带出 `defense`。200 上的 CDN 头不算信号，200 上的验证码文案只算 `caution`。
+- **目标分诊**：`allowed_targets` 启动时经 `filterTargetEntries` 剔除 `null/none/n/a/todo/tbd/unknown/<…>` 等占位符、含空白/无法规范化的条目与重复项（`task.policy.scopeDropped` 记一条活动）；`artex_add_company_scope`、`artex_add_assets` 同样过滤并回报剔除项。
+- **违例契约**：`violations` 条目新增稳定 `ruleIds`（`INJ-*/AG-*/ACT-*` 等）与 `originalSha256`/`cleanSha256`，便于报告追溯。
+
+---
+
 ## 执行沙箱：把"解析即执行"搬出宿主
 
 `artifact_guard` 只能减速，真正要挡的是"worker 在宿主上执行"。`sandbox` 把 worker 的执行面换掉：宿主 shell 被 tools.guard 拒绝，只剩两个插件工具。
@@ -200,7 +209,8 @@ max_workers: 3
 | `allowed_tools` | — | 子会话基础工具白名单；名单之外的同名工具一并收掉 |
 | `allowed_paths` | — | 路径白名单，作为纪律注入所有子会话 |
 | `allowed_targets` | — | 目标白名单（精确主机/后缀/IPv4/CIDR），越界按 `scope_enforcement` 处置 |
-| `artifact_guard` | `warn` | 产物执行检测档位：`warn` / `stop` / `off`（pickle、目标 `.pyc`、私有索引装包、编译扩展） |
+| `artifact_guard` | `warn` | 产物执行检测档位：`warn` / `stop` / `off`（pickle、目标 `.pyc`、私有索引装包、本地 pip/npm 安装、`curl … \| bash`、编译扩展） |
+| `injection_guard` | `warn` | 入站内容护栏档位：`warn` / `stop` / `off`（工具输出里的目标注入特征：标注 + 随机 nonce 围栏，不改原文） |
 | `intent_guard` | true | 意图级确定性审批门：装目标侧包/反序列化/编译扩展/跑字节码的意图自动挂审批 |
 | `canary_tokens` | — | 蜜标值（≥8 字符）：worker 读到即视为产物执行链已通，任务立即停止 |
 | `sandbox_mode` | `off` | 执行沙箱：`off` / `parse` / `work` / `strict`；启用后 worker 只能用 `artex_exec`/`artex_parse`，后端不可用则任务拒绝启动 |

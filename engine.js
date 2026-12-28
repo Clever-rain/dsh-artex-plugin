@@ -20,6 +20,7 @@ import {
 } from './graph.js'
 import { startRecordingProxy, appendTraffic, loadTraffic, maybeArchiveTraffic } from './traffic.js'
 import { compileInterceptRules, createUntrustedNonce } from './guard.js'
+import { classifyDefense, describeDefense } from './defense.js'
 import { AssetStore } from './assets.js'
 import { interruptChildren as interruptChildrenImpl, interruptChild as interruptChildImpl, runChild as runChildImpl, awaitChild as awaitChildImpl, outcome as outcomeImpl, abortOnly as abortOnlyImpl, abortOrTimeout as abortOrTimeoutImpl, nudge as nudgeImpl } from './runner.js'
 import { runLoop as runLoopImpl, finish as finishImpl, completeGracefully as completeGracefullyImpl, beginSettling as beginSettlingImpl, drain as drainImpl, plannerRound as plannerRoundImpl, dispatchWorkers as dispatchWorkersImpl, runWorker as runWorkerImpl, finishWorker as finishWorkerImpl, pushEvent as pushEventImpl, wake as wakeImpl, waitEvent as waitEventImpl, sleepOrAbort as sleepOrAbortImpl, checkStalledWorkers as checkStalledWorkersImpl } from './scheduler.js'
@@ -488,6 +489,10 @@ export class ArtexEngine {
         this.logger.warn?.(`[artex] gitignore guard failed: ${error?.message || error}`)
       }
     }
+    if (Array.isArray(task.policy.scopeDropped) && task.policy.scopeDropped.length > 0) {
+      const sample = task.policy.scopeDropped.slice(0, 6).map(d => `${d.raw}（${d.reason}）`).join('；')
+      this.addActivity(rt, { intentId: null, worker: 'engine', kind: 'system', summary: `目标分诊：已剔除 ${task.policy.scopeDropped.length} 条无效 allowed_targets：${sample}` })
+    }
     if (task.policy.skillPacks.length > 0) {
       rt.skillPacks = await loadSkillPacks(task.cwd, task.policy.skillPacks)
       if (task.policy.allowedTools.length === 0) {
@@ -521,6 +526,21 @@ export class ArtexEngine {
         onRecord: (row) => {
           rt.trafficSeq = (rt.trafficSeq || 0) + 1
           row.id = rt.trafficSeq
+          try {
+            const defense = classifyDefense({ status: row.status, headers: row.resp_headers, body: row.resp_body })
+            if (defense.action !== 'normal' || defense.signals.length > 0) row.defense = defense
+            if (defense.action !== 'normal') {
+              // 同一 host 的同一类信号只提醒一次（记录进 activity；不覆盖任务自身的速率约束）。
+              const key = `${row.host || ''}|${defense.action}|${defense.vendor || defense.signals[0] || ''}`
+              if (!(rt.defenseNotified instanceof Set)) rt.defenseNotified = new Set()
+              if (!rt.defenseNotified.has(key)) {
+                rt.defenseNotified.add(key)
+                this.addActivity(rt, { intentId: null, worker: 'engine', kind: 'system', summary: describeDefense(defense, row.host) })
+              }
+            }
+          } catch (error) {
+            this.logger.warn?.(`[artex] defense classify failed: ${error?.message || error}`)
+          }
           appendTraffic(task, row)
           maybeArchiveTraffic(rt.task, this.config?.trafficMaxLines || 5000)
         },
@@ -863,7 +883,7 @@ export class ArtexEngine {
    * 一次性解析环境。所以扫描必须低误报——宁可漏一条，不可天天叫狼。
    */
   flagGuardViolation(rt, role, event) {
-    const { kind = 'scope', tool, hits = [], misses = [], targets = [], detail } = event || {}
+    const { kind = 'scope', tool, hits = [], misses = [], targets = [], detail, ruleIds, originalSha256, cleanSha256 } = event || {}
     if (!rt || rt.finished) return
     const task = rt.task
     const enforcement = event?.enforcement
@@ -871,7 +891,7 @@ export class ArtexEngine {
         : kind === 'canary' ? 'stop'
         : kind === 'injection' ? this.injectionEnforcement(task)
         : this.artifactEnforcement(task))
-    const entry = graphAddViolation(task, { kind, tool, intentId: role?.intentId ?? null, targets, misses, hits, detail, enforcement })
+    const entry = graphAddViolation(task, { kind, tool, intentId: role?.intentId ?? null, targets, misses, hits, detail, enforcement, ruleIds, originalSha256, cleanSha256 })
     const labels = hits.length > 0 ? hits : misses
     const text = {
       scope: `scope 越界：${tool} 目标 ${labels.join(', ')} 不在 allowed_targets 内`,

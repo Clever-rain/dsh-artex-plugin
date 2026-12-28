@@ -9,6 +9,7 @@ import { searchTraffic, getTraffic, loadTraffic } from '../traffic.js'
 import { addGoals, setConstraints, listFindings, updateFindingReport, expandDigest, normalizeTrafficRefs, trafficRefIds, resolveToolApproval, updateGoalText, deleteGoal, markAllGoalsMet } from '../model.js'
 import { writeReportFiles } from '../report.js'
 import { oneLine } from '../util.js'
+import { filterTargetEntries, isPlaceholderTarget } from '../guard.js'
 
 export function parityTools({ engine, config }) {
   return [
@@ -52,13 +53,16 @@ export function parityTools({ engine, config }) {
           : args.name ? [{ type: args.type || 'other', name: args.name }] : [])
           .map(a => (company && !a.company ? { ...a, company } : a))
         if (items.length === 0) throw new Error('assets 或 name 至少给一个')
-        const results = addAssets(rt.task, items)
+        // 目标分诊：占位符资产名/键（null、none、<name>、含空白等）不入图。
+        const validItems = items.filter(a => !isPlaceholderTarget(a?.name) && !(a?.key && isPlaceholderTarget(a.key)))
+        if (validItems.length === 0) throw new Error(`资产名全部为占位符/非法输入（已剔除 ${items.length} 条）：${items.map(a => a?.name).filter(Boolean).slice(0, 4).join('、')}`)
+        const results = addAssets(rt.task, validItems)
         // 同步到全局资产图（<cwd>/.artex/assets.json，原版资产图 + 公司维度）。
         let global = []
         const gstore = typeof engine.storeFor === 'function' ? engine.storeFor(rt.task.cwd)?.assets : undefined
         if (gstore) {
           try {
-            global = await gstore.upsert(items, rt.task.id)
+            global = await gstore.upsert(validItems, rt.task.id)
             for (let i = 0; i < results.length && i < global.length; i += 1) {
               if (results[i]?.asset && global[i]?.id) results[i].asset.globalId = global[i].id
             }
@@ -294,6 +298,8 @@ export function parityTools({ engine, config }) {
             req_body: String(r.req_body || '').slice(0, 300),
             resp_body: String(r.resp_body || '').slice(0, 500),
             error: r.error,
+            // 防御信号分类（限流/挑战/验证码/WAF）：只有值得注意时才带出，旧记录没有该字段。
+            ...(r.defense ? { defense: r.defense } : {}),
           })),
         })
       },
@@ -710,10 +716,16 @@ export function parityTools({ engine, config }) {
         requireOwner(agent, task)
         const gstore = typeof engine.storeFor === 'function' ? engine.storeFor(task.cwd)?.assets : undefined
         if (!gstore) throw new Error('当前引擎没有全局资产存储（storeFor.assets 不可用）')
-        const patterns = Array.isArray(args.scope) && args.scope.length > 0 ? args.scope : args.pattern ? [args.pattern] : []
+        let patterns = Array.isArray(args.scope) && args.scope.length > 0 ? args.scope : args.pattern ? [args.pattern] : []
         if (patterns.length === 0) throw new Error('scope 或 pattern 至少给一个')
+        // 目标分诊：占位符/非法/重复条目剔除后再入公司范围。
+        const triage = filterTargetEntries(patterns)
+        if (triage.kept.length === 0) {
+          throw new Error(`scope 条目全部无效：${triage.dropped.map(d => `${d.raw}（${d.reason}）`).join('；') || '空输入'}`)
+        }
+        patterns = triage.kept
         const { company, added } = await gstore.addCompanyScope(args.company, patterns)
-        return `公司 ${company.name} 范围已更新：新增 ${added.length} 条（共 ${company.scope.length} 条）`
+        return `公司 ${company.name} 范围已更新：新增 ${added.length} 条（共 ${company.scope.length} 条）${triage.dropped.length > 0 ? `；已剔除无效项 ${triage.dropped.length} 条` : ''}`
       },
     }),
   ]
