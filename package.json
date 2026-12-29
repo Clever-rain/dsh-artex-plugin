@@ -51,6 +51,7 @@
     "config.js",
     "policy.js",
     "cordis.patch.yml",
+    "CHANGELOG.md",
     "locale/*.json",
     "icon.svg",
     "README.md",
